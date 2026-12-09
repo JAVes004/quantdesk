@@ -63,8 +63,9 @@ def implied_vol(price, S, K, T, r, kind="call", q=0.0) -> float:
     """Volatility that makes Black-Scholes match an observed price (NaN if impossible)."""
     if not np.isfinite(price) or price <= 0 or T <= 0:
         return np.nan
-    intrinsic = max(S - K * np.exp(-r * T), 0) if kind == "call" else max(K * np.exp(-r * T) - S, 0)
-    upper = S if kind == "call" else K * np.exp(-r * T)
+    Sq, Kr = S * np.exp(-q * T), K * np.exp(-r * T)
+    intrinsic = max(Sq - Kr, 0) if kind == "call" else max(Kr - Sq, 0)
+    upper = Sq if kind == "call" else Kr
     if price <= intrinsic + 1e-8 or price >= upper:
         return np.nan
     f = lambda s: float(bs_price(S, K, T, r, s, kind, q)) - price
@@ -80,8 +81,9 @@ def expected_move(S, iv, T):
 
 
 # ---------------------------------------------------------------- option chains
-def clean_chain(df: pd.DataFrame, S: float, T: float, r: float, kind: str) -> pd.DataFrame:
-    """Add mid price, our own implied vol (from the mid) and Greeks to a raw Yahoo chain."""
+def clean_chain(df: pd.DataFrame, S: float, T: float, r: float, kind: str, q: float = 0.0) -> pd.DataFrame:
+    """Add mid price, our own implied vol (from the mid) and Greeks to a raw Yahoo chain.
+    q = continuous dividend yield (KO, XOM, JPM... pay dividends, which lowers call values)."""
     if df is None or len(df) == 0:
         return pd.DataFrame()
     d = df.copy()
@@ -92,17 +94,18 @@ def clean_chain(df: pd.DataFrame, S: float, T: float, r: float, kind: str) -> pd
     two_sided = (d["bid"] > 0) & (d["ask"] > 0)
     d["mid"] = np.where(two_sided, (d["bid"] + d["ask"]) / 2, d["lastPrice"])
     d["spread %"] = np.where(two_sided & (d["mid"] > 0), (d["ask"] - d["bid"]) / d["mid"], np.nan)
-    d["iv"] = [implied_vol(p, S, k, T, r, kind) for p, k in zip(d["mid"], d["strike"])]
+    d["iv"] = [implied_vol(p, S, k, T, r, kind, q) for p, k in zip(d["mid"], d["strike"])]
     yahoo_iv = d["impliedVolatility"].where(d["impliedVolatility"].between(0.03, 3.0))
     d["iv"] = d["iv"].where(d["iv"].between(0.03, 3.0), yahoo_iv)
     d = d[d["iv"].notna() & (d["mid"] > 0)].copy()
     if d.empty:
         return d
-    g = bs_greeks(S, d["strike"].values, T, r, d["iv"].values, kind)
+    g = bs_greeks(S, d["strike"].values, T, r, d["iv"].values, kind, q)
     for k in ("delta", "gamma", "vega", "theta"):
         d[k] = g[k]
     d["bs price"] = g["price"]
     d["moneyness"] = d["strike"] / S
+    d["q"] = q
     return d.reset_index(drop=True)
 
 
@@ -137,7 +140,7 @@ STRATEGIES = {
 
 def _leg(kind, row, qty):
     return {"kind": kind, "strike": float(row["strike"]), "qty": qty,
-            "price": float(row["mid"]), "iv": float(row["iv"])}
+            "price": float(row["mid"]), "iv": float(row["iv"]), "q": float(row.get("q", 0.0))}
 
 
 def build_strategy(name: str, calls: pd.DataFrame, puts: pd.DataFrame, S: float) -> list[dict]:
@@ -193,7 +196,7 @@ def strategy_value(legs, S, T_left, r):
         if lg["kind"] == "stock":
             v = v + lg["qty"] * S
         else:
-            v = v + lg["qty"] * bs_price(S, lg["strike"], T_left, r, lg["iv"], lg["kind"])
+            v = v + lg["qty"] * bs_price(S, lg["strike"], T_left, r, lg["iv"], lg["kind"], lg.get("q", 0.0))
     return v
 
 
@@ -212,7 +215,7 @@ def strategy_greeks(legs, S, T, r):
         if lg["kind"] == "stock":
             out["delta"] += lg["qty"]
             continue
-        g = bs_greeks(S, lg["strike"], T, r, lg["iv"], lg["kind"])
+        g = bs_greeks(S, lg["strike"], T, r, lg["iv"], lg["kind"], lg.get("q", 0.0))
         for k in out:
             out[k] += lg["qty"] * float(g[k])
     return out
@@ -231,7 +234,8 @@ def strategy_stats(legs, S0, T, r, sigma) -> dict:
     idx = np.where(np.diff(sign) != 0)[0]
     breakevens = [float(grid[i] - pnl[i] * (grid[i + 1] - grid[i]) / (pnl[i + 1] - pnl[i])) for i in idx]
     # lognormal terminal distribution (risk-neutral, using the position's vol)
-    m = np.log(S0) + (r - 0.5 * sigma**2) * T
+    q = max((lg.get("q", 0.0) for lg in legs), default=0.0)
+    m = np.log(S0) + (r - q - 0.5 * sigma**2) * T
     s = sigma * np.sqrt(max(T, MIN_T))
     cdf = norm.cdf((np.log(grid) - m) / s)
     prob = np.diff(cdf)

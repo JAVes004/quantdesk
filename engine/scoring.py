@@ -8,17 +8,20 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-FACTORS = ["Risk-adj. return", "Trend", "Momentum", "Valuation", "Sentiment", "Stability"]
+from .market import stock_regime_score
 
-DEFAULT_WEIGHTS = {"Risk-adj. return": 25, "Trend": 20, "Momentum": 15,
-                   "Valuation": 15, "Sentiment": 10, "Stability": 15}
+FACTORS = ["Risk-adj. return", "Trend", "Momentum", "Valuation", "Sentiment", "Stability", "Market regime"]
+
+DEFAULT_WEIGHTS = {"Risk-adj. return": 25, "Trend": 15, "Momentum": 15, "Valuation": 15,
+                   "Sentiment": 10, "Stability": 10, "Market regime": 10}
 
 
 def _clip(x):
     return float(np.clip(x, 0, 100)) if x is not None and np.isfinite(x) else np.nan
 
 
-def factor_scores(risk: pd.Series, tech: pd.Series, fund: dict, sentiment: float) -> dict:
+def factor_scores(risk: pd.Series, tech: pd.Series, fund: dict, sentiment: float,
+                  regime_score: float | None = None) -> dict:
     s = {}
     # Sharpe 0 -> 50 ; each +1.0 of Sharpe adds 25 points
     s["Risk-adj. return"] = _clip(50 + 25 * risk["Sharpe"])
@@ -41,6 +44,8 @@ def factor_scores(risk: pd.Series, tech: pd.Series, fund: dict, sentiment: float
     vol_part = _clip(100 - 200 * (risk["Volatility"] - 0.15))
     dd_part = _clip(100 + 150 * risk["Max Drawdown"])
     s["Stability"] = float(np.nanmean([vol_part, dd_part]))
+    # Market regime, scaled by beta: calm markets help high-beta stocks most, stress hurts them most
+    s["Market regime"] = stock_regime_score(regime_score, risk.get("Beta")) if regime_score is not None else np.nan
     return s
 
 
@@ -94,12 +99,12 @@ def rationale(scores: dict) -> str:
 
 
 def score_universe(risk: pd.DataFrame, tech: pd.DataFrame, fundamentals: dict, sentiments: dict,
-                   weights: dict, buy_th: float, avoid_th: float) -> pd.DataFrame:
+                   weights: dict, buy_th: float, avoid_th: float, regime_score: float | None = None) -> pd.DataFrame:
     rows = []
     for t in tech.index:
         if t not in risk.index:
             continue
-        sc = factor_scores(risk.loc[t], tech.loc[t], fundamentals.get(t, {}), sentiments.get(t, np.nan))
+        sc = factor_scores(risk.loc[t], tech.loc[t], fundamentals.get(t, {}), sentiments.get(t, np.nan), regime_score)
         comp = composite(sc, weights)
         rows.append({"Ticker": t, **sc, "Score": comp, "View": view(comp, buy_th, avoid_th),
                      "Why": rationale(sc)})

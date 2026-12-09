@@ -22,10 +22,11 @@ def drawdown_series(r: pd.Series) -> pd.Series:
 
 
 def risk_table(prices: pd.DataFrame, benchmark: str, rf: float, return_haircut=0.0,
-               vol_mult=1.0, annual_fee=0.0) -> pd.DataFrame:
+               vol_mult=1.0, annual_fee=0.0, exp_returns: dict | None = None) -> pd.DataFrame:
     """Annualized risk/return statistics for each column, with scenario adjustments.
 
     Expected return = historical mean daily return x 252  - haircut - fee
+    (or, if exp_returns is given, the forward-looking blended estimate - haircut - fee)
     Volatility      = stdev(daily) x sqrt(252) x vol_mult
     """
     rets = daily_returns(prices)
@@ -35,19 +36,22 @@ def risk_table(prices: pd.DataFrame, benchmark: str, rf: float, return_haircut=0
         r = rets[t].dropna()
         if len(r) < 30:
             continue
-        mu = r.mean() * TRADING_DAYS - return_haircut - annual_fee
+        hist_mu = r.mean() * TRADING_DAYS
+        base_mu = exp_returns.get(t, hist_mu) if exp_returns else hist_mu
+        mu = base_mu - return_haircut - annual_fee
         vol = r.std() * np.sqrt(TRADING_DAYS) * vol_mult
         downside = np.sqrt((np.minimum(r, 0) ** 2).mean()) * np.sqrt(TRADING_DAYS) * vol_mult
         a = pd.concat([r, bench], axis=1, join="inner").dropna()
         beta = a.iloc[:, 0].cov(a.iloc[:, 1]) / a.iloc[:, 1].var()
-        bench_mu = a.iloc[:, 1].mean() * TRADING_DAYS - return_haircut
+        bench_base = exp_returns.get(benchmark) if exp_returns else None
+        bench_mu = (bench_base if bench_base is not None else a.iloc[:, 1].mean() * TRADING_DAYS) - return_haircut
         mdd = max_drawdown(r)
         years = len(r) / TRADING_DAYS
         cagr = (1 + r).prod() ** (1 / years) - 1 if years > 0 else np.nan
         var95 = -np.percentile(r, 5) * vol_mult
         cvar95 = -r[r <= np.percentile(r, 5)].mean() * vol_mult
         rows.append({
-            "Ticker": t, "Exp. Return": mu, "CAGR (hist.)": cagr, "Volatility": vol,
+            "Ticker": t, "Exp. Return": mu, "Hist. mean return": hist_mu, "CAGR (hist.)": cagr, "Volatility": vol,
             "Sharpe": (mu - rf) / vol, "Sortino": (mu - rf) / downside if downside > 0 else np.nan,
             "Beta": beta, "Alpha (Jensen)": mu - (rf + beta * (bench_mu - rf)),
             "Max Drawdown": mdd, "Calmar": mu / abs(mdd) if mdd < 0 else np.nan,

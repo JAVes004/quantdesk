@@ -47,6 +47,11 @@ def get_fundamentals(ticker: str) -> dict:
         out["PEG"] = info.get("pegRatio")
     mc, fcf = out.get("Market Cap"), out.get("Free Cash Flow")
     out["FCF Yield"] = fcf / mc if mc and fcf else None
+    # Dividend yield as a fraction (Yahoo's own 'dividendYield' field changed units over time,
+    # so compute it from the annual dividend and price instead).
+    rate, px = info.get("dividendRate"), info.get("currentPrice") or info.get("regularMarketPrice")
+    dy = rate / px if rate and px else info.get("trailingAnnualDividendYield")
+    out["Dividend Yield"] = float(min(max(dy, 0.0), 0.15)) if isinstance(dy, (int, float)) and dy == dy else 0.0
     return out
 
 
