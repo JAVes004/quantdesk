@@ -13,7 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from engine import backtest, data, export, metrics, portfolio, scoring, sentiment, simulate
+from engine import backtest, data, export, forecast, market, metrics, portfolio, scoring, sentiment, simulate
 from engine import options as opt
 
 st.set_page_config(page_title="Quant Desk", page_icon="▌", layout="wide", initial_sidebar_state="expanded")
@@ -143,20 +143,30 @@ def load_expiries(t):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
-def load_chain(t, expiry, spot, r, hv):
+def load_market():
+    return market.get_market_series("2y")
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def load_long_prices(tickers: tuple, bench: str):
+    return data.get_prices(list(tickers), bench, "10y")[0]
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def load_chain(t, expiry, spot, r, hv, q=0.0):
     """Cleaned chain for one expiry.  Falls back to a model chain (IV = HV) if Yahoo has none."""
     T = data.years_to(expiry)
     calls_raw, puts_raw = data.get_chain(t, expiry)
-    calls = opt.clean_chain(calls_raw, spot, T, r, "call")
-    puts = opt.clean_chain(puts_raw, spot, T, r, "put")
+    calls = opt.clean_chain(calls_raw, spot, T, r, "call", q)
+    puts = opt.clean_chain(puts_raw, spot, T, r, "put", q)
     source = "market"
     if calls.empty or puts.empty:
         step = max(round(spot * 0.025, 0), 0.5)
         ks = np.arange(max(step, round(spot * 0.6 / step) * step), spot * 1.4, step)
         mk = lambda kind: pd.DataFrame({"strike": ks, "bid": 0.0, "ask": 0.0,
-                                        "lastPrice": opt.bs_price(spot, ks, T, r, hv, kind),
+                                        "lastPrice": opt.bs_price(spot, ks, T, r, hv, kind, q),
                                         "impliedVolatility": hv, "volume": 0, "openInterest": 0})
-        calls, puts = opt.clean_chain(mk("call"), spot, T, r, "call"), opt.clean_chain(mk("put"), spot, T, r, "put")
+        calls, puts = opt.clean_chain(mk("call"), spot, T, r, "call", q), opt.clean_chain(mk("put"), spot, T, r, "put", q)
         source = "model (no market chain: IV set to HV20)"
     return calls, puts, T, source
 
@@ -206,7 +216,16 @@ with st.sidebar:
             s["haircut"] = c2.number_input("Return cut", -0.2, 0.5, s["haircut"], 0.01, format="%.2f", key=f"hc{name}")
             s["vol"] = c1.number_input("Vol ×", 0.5, 3.0, s["vol"], 0.05, key=f"vm{name}")
             s["fee"] = c2.number_input("Annual fee", 0.0, 0.1, s["fee"], 0.0025, format="%.4f", key=f"fe{name}")
-        st.caption("Return cut and fee are subtracted from the historical annual return; Vol × scales volatility.")
+        live_rf_on = st.checkbox("Use live 3-month T-bill as risk-free", True,
+                                 help="Baseline and Added question use the live T-bill yield; Less favorable uses it + 1 point.")
+        st.caption("Return cut and fee are subtracted from the expected return; Vol × scales volatility.")
+    with st.expander("Expected-return model"):
+        st.caption("Blend of three estimates of next-year return (weights re-normalize if one is missing).")
+        er_w = {"Historical": st.slider("Historical average", 0, 100, 20, 5),
+                "CAPM": st.slider("CAPM (rf + β × equity premium)", 0, 100, 50, 5),
+                "Analyst target": st.slider("Analyst price target", 0, 100, 30, 5)}
+        erp = st.number_input("Equity risk premium", 0.0, 0.12, 0.05, 0.005, format="%.3f",
+                              help="Extra annual return investors expect from the stock market over T-bills.")
     with st.expander("Signal weights & thresholds"):
         weights = {f: st.slider(f, 0, 50, scoring.DEFAULT_WEIGHTS[f], 5) for f in scoring.FACTORS}
         buy_th = st.slider("BUY if score ≥", 50, 90, 65)
@@ -218,8 +237,6 @@ with st.sidebar:
     st.markdown("<div class='qd-note'>Data: Yahoo Finance (free, ~15 min delayed).<br>Education only · not financial advice.</div>",
                 unsafe_allow_html=True)
 
-SC = st.session_state.scen[active]
-RF = SC["rf"]
 tick_req, BENCH, PERIOD = st.session_state.run_args
 
 # ===================================================================== header
@@ -243,7 +260,20 @@ if not TICKERS:
 
 tech = metrics.technicals(prices, BENCH)
 TICKERS = [t for t in TICKERS if t in tech.index]
-FUND, NEWS, SENT, EARN, SNAP = {}, {}, {}, {}, {}
+
+# ---- market regime & live risk-free rate
+MKT = load_market()
+REG = market.regime(MKT, prices[BENCH])
+LIVE_RF = REG["readings"].get("3m T-bill")
+SCEN = {k: dict(v) for k, v in st.session_state.scen.items()}
+if live_rf_on and LIVE_RF is not None and np.isfinite(LIVE_RF):
+    for k in SCEN:
+        SCEN[k]["rf"] = LIVE_RF + (0.01 if k == "Less favorable" else 0.0)
+SC = SCEN[active]
+RF = SC["rf"]
+RF0 = SCEN["Baseline"]["rf"]
+
+FUND, NEWS, SENT, EARN, SNAP, VOLF, QDIV = {}, {}, {}, {}, {}, {}, {}
 bar = st.progress(0.0, text="Loading fundamentals, news and option chains…")
 for i, t in enumerate(TICKERS):
     FUND[t] = load_fund(t)
@@ -251,8 +281,10 @@ for i, t in enumerate(TICKERS):
     EARN[t] = load_earnings(t)
     exps = load_expiries(t)
     spot, hv = float(tech.loc[t, "Price"]), float(tech.loc[t, "HV 20d"])
+    QDIV[t] = float(FUND[t].get("Dividend Yield") or 0.0)
+    VOLF[t] = forecast.ewma_vol(prices[t])
     exp = data.pick_expiry(exps, target_dte) if exps else (pd.Timestamp.today() + pd.Timedelta(days=target_dte)).strftime("%Y-%m-%d")
-    calls, puts, T, src = load_chain(t, exp, spot, DEFAULT_SCEN["Baseline"]["rf"], hv)
+    calls, puts, T, src = load_chain(t, exp, spot, RF0, hv, QDIV[t])
     iv = opt.atm_iv(calls, puts, spot)
     e = EARN[t]
     SNAP[t] = {"Expiry": exp, "Days": round(T * 365), "ATM IV": iv, "HV 20d": hv, "IV / HV": iv / hv if hv else np.nan,
@@ -263,21 +295,49 @@ bar.empty()
 SNAP_DF = pd.DataFrame(SNAP).T
 
 
+HIST = metrics.risk_table(prices, BENCH, RF0)      # unadjusted history: beta, historical mean, vol
+YEARS = {t: prices[t].dropna().shape[0] / 252 for t in prices.columns}
+
+
+def er_parts(t: str, rf: float) -> dict:
+    tgt = FUND.get(t, {}).get("Analyst Target") if t != BENCH else None
+    beta = HIST.loc[t, "Beta"] if t in HIST.index else 1.0
+    return forecast.expected_return_parts(HIST.loc[t, "Hist. mean return"], beta, rf, erp,
+                                          float(prices[t].dropna().iloc[-1]), tgt, YEARS[t], HIST.loc[t, "Volatility"])
+
+
 def board_for(sc: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
-    risk = metrics.risk_table(prices, BENCH, sc["rf"], sc["haircut"], sc["vol"], sc["fee"])
-    b = scoring.score_universe(risk, tech, FUND, SENT, weights, buy_th, avoid_th)
+    exp_r = {t: forecast.blend(er_parts(t, sc["rf"]), er_w) for t in TICKERS + [BENCH]}
+    risk = metrics.risk_table(prices, BENCH, sc["rf"], sc["haircut"], sc["vol"], sc["fee"], exp_returns=exp_r)
+    b = scoring.score_universe(risk, tech, FUND, SENT, weights, buy_th, avoid_th, REG["score"])
     b["Options idea"] = [scoring.options_idea(v, SNAP[t]["IV / HV"], cheap, rich) for t, v in b["View"].items()]
+    for t in b.index:
+        sig = (VOLF[t] if np.isfinite(VOLF[t]) else risk.loc[t, "Volatility"] / sc["vol"]) * sc["vol"]
+        prr = forecast.price_range(float(tech.loc[t, "Price"]), risk.loc[t, "Exp. Return"], sig)
+        b.loc[t, "12m median"], b.loc[t, "12m low (5%)"], b.loc[t, "12m high (95%)"] = prr["median"], prr["low"], prr["high"]
+        b.loc[t, "Vol forecast"] = sig
     return b, risk
 
 
-BOARDS = {name: board_for(s) for name, s in st.session_state.scen.items()}
+BOARDS = {name: board_for(s) for name, s in SCEN.items()}
 BOARD, RISK = BOARDS[active]
 
-tabs = st.tabs(["◆ SIGNAL BOARD", "RISK & RETURN", "TECHNICALS", "FUNDAMENTALS & NEWS", "OPTIONS LAB",
+tabs = st.tabs(["◆ SIGNAL BOARD", "STOCK TEAR SHEET", "RISK & RETURN", "TECHNICALS", "FUNDAMENTALS & NEWS", "OPTIONS LAB",
                 "MARKET-MAKER LAB", "PORTFOLIO", "BACKTEST", "METHOD & CHECKS"])
 
 # ===================================================================== 1. signal board
 with tabs[0]:
+    rd = REG["readings"]
+    rcol = GREEN if REG["label"] == "RISK-ON" else RED if REG["label"] == "RISK-OFF" else AMBER
+    section("MARKET REGIME", "Overall market conditions. Feeds the 'Market regime' factor (scaled by each stock's beta) "
+            "and the suggested stock allocation in the Portfolio tab.")
+    cards([("Regime", f"<span style='color:{rcol}'>{REG['label']}</span>", f"score {REG['score']:.0f} / 100"),
+           ("VIX", f"{rd['VIX']:.1f}" if "VIX" in rd else "–", "fear gauge (20 ≈ normal)"),
+           ("10y Treasury", pct(rd.get("10y yield"), 2), "long-term rates"),
+           ("3m T-bill", pct(rd.get("3m T-bill"), 2), "risk-free used" if live_rf_on else "not used (manual rf)"),
+           ("Curve 10y−3m", pct(rd.get("Curve 10y-3m"), 2), "negative = inverted"),
+           (f"{BENCH} vs 200d", pct(rd.get("Market vs 200d")), "market trend"),
+           ("Suggested in stocks", pct(REG["equity_allocation"], 0), "rest in T-bills")])
     counts = BOARD["View"].value_counts()
     b1y = prices[BENCH].iloc[-1] / prices[BENCH].iloc[-253] - 1 if len(prices) > 253 else np.nan
     cards([("Universe", len(TICKERS), f"vs {BENCH}"), ("BUY", counts.get("BUY", 0), f"score ≥ {buy_th}"),
@@ -285,9 +345,12 @@ with tabs[0]:
            ("Avg Sharpe", f"{RISK.loc[TICKERS, 'Sharpe'].mean():.2f}", active),
            (f"{BENCH} 1y", pct(b1y), "benchmark")])
 
-    section("RECOMMENDATIONS", f"Composite of six factor scores (0–100), weighted as set in the sidebar. Scenario: {active}.")
+    section("RECOMMENDATIONS", f"Composite of seven factor scores (0–100), weighted as set in the sidebar. "
+            f"12-month price range = lognormal model using the blended expected return and EWMA volatility. Scenario: {active}.")
     view = BOARD[["Score", "View", "Options idea"]].join(tech[["Price"]]).join(
-        RISK[["Exp. Return", "Volatility", "Sharpe", "Max Drawdown"]]).join(SNAP_DF[["IV / HV", "Expiry"]])
+        BOARD[["12m median", "12m low (5%)", "12m high (95%)"]])
+    view["Analyst target"] = [FUND[t].get("Analyst Target") for t in view.index]
+    view = view.join(RISK[["Exp. Return", "Volatility", "Sharpe", "Max Drawdown"]]).join(SNAP_DF[["IV / HV", "Expiry"]])
     view["Next earnings"] = [EARN[t].strftime("%Y-%m-%d") if EARN[t] is not None else "–" for t in view.index]
     view["Why"] = BOARD["Why"]
     view = view.sort_values("Score", ascending=False)
@@ -295,7 +358,8 @@ with tabs[0]:
     disp["IV / HV"] = disp["IV / HV"].astype(float)
     st.dataframe(color_view(disp.style), width="stretch", height=min(42 + 35 * len(disp), 740),
                  column_config={"Score": st.column_config.ProgressColumn("Score", min_value=0, max_value=100, format="%.0f"),
-                                "Price": st.column_config.NumberColumn(format="$%.2f"),
+                                **{c: st.column_config.NumberColumn(format="$%.2f") for c in
+                                   ["Price", "12m median", "12m low (5%)", "12m high (95%)", "Analyst target"]},
                                 "Sharpe": st.column_config.NumberColumn(format="%.2f"),
                                 "IV / HV": st.column_config.NumberColumn(format="%.2f"),
                                 "Why": st.column_config.TextColumn(width="medium"),
@@ -343,8 +407,131 @@ with tabs[0]:
         sv[f"{n} score"] = BOARDS[n][0]["Score"].round(1)
     st.dataframe(sv, width="stretch")
 
-# ===================================================================== 2. risk & return
+# ===================================================================== 1b. stock tear sheet
 with tabs[1]:
+    order = list(BOARD.sort_values("Score", ascending=False).index)
+    t = st.selectbox("Stock", order, key="ts_t", format_func=lambda x: f"{x} · {FUND[x].get('Name') or ''}")
+    f, b, r = FUND[t], BOARD.loc[t], RISK.loc[t]
+    spot = float(tech.loc[t, "Price"])
+    st.markdown(f"<div style='margin:.3rem 0 .6rem 0'><span class='qd-title' style='font-size:1.6rem'>{t}</span>"
+                f"<span class='qd-sub'>  {f.get('Name') or ''} · {f.get('Sector') or '–'} · {f.get('Industry') or ''}</span>"
+                f"  {tag(b['View'])}  <span class='qd-sub'>score <b style='color:{TEXT}'>{b['Score']:.0f}</b>/100 · {active}</span></div>",
+                unsafe_allow_html=True)
+    e = EARN[t]
+    cards([("Price", money(spot), f"div. yield {pct(QDIV[t])}"),
+           ("12m model median", money(b["12m median"]), f"{(b['12m median'] / spot - 1) * 100:+.1f}% vs today"),
+           ("12m 90% range", f"{money(b['12m low (5%)'], 0)}–{money(b['12m high (95%)'], 0)}", "5th – 95th percentile"),
+           ("Analyst target", money(f.get("Analyst Target")) if f.get("Analyst Target") else "–", f"{f.get('# Analysts') or 0} analysts · {f.get('Analyst Rating') or '–'}"),
+           ("Expected return", pct(r["Exp. Return"]), "blended, scenario-adjusted"),
+           ("Vol forecast", pct(b["Vol forecast"]), f"β {r['Beta']:.2f} · Sharpe {r['Sharpe']:.2f}"),
+           ("Next earnings", e.strftime("%b %d, %Y") if e is not None else "–", "⚠ before option expiry" if SNAP[t]["Earnings before expiry"] else "")])
+
+    c1, c2 = st.columns([1.55, 1])
+    with c1:
+        px = prices[t].dropna().tail(252)
+        cone = forecast.price_cone(spot, r["Exp. Return"], b["Vol forecast"], 252)
+        fut = pd.bdate_range(px.index[-1], periods=253)
+        fig = go.Figure()
+        fig.add_scatter(x=list(fut) + list(fut[::-1]), y=list(cone["p95"]) + list(cone["p05"][::-1]), fill="toself",
+                        fillcolor="rgba(245,185,66,0.08)", line=dict(width=0), name="90% range", hoverinfo="skip")
+        fig.add_scatter(x=list(fut) + list(fut[::-1]), y=list(cone["p75"]) + list(cone["p25"][::-1]), fill="toself",
+                        fillcolor="rgba(245,185,66,0.18)", line=dict(width=0), name="50% range", hoverinfo="skip")
+        fig.add_scatter(x=fut, y=cone["p50"], name="model median", line=dict(color=AMBER, dash="dash", width=1.6))
+        full = prices[t].dropna()
+        fig.add_scatter(x=px.index, y=px, name=t, line=dict(color=TEXT, width=1.8))
+        fig.add_scatter(x=px.index, y=full.rolling(50).mean().tail(len(px)), name="SMA 50", line=dict(color=BLUE, width=1))
+        fig.add_scatter(x=px.index, y=full.rolling(200).mean().tail(len(px)), name="SMA 200", line=dict(color=PURPLE, width=1))
+        if f.get("Analyst Target"):
+            fig.add_scatter(x=[fut[-1]], y=[f["Analyst Target"]], mode="markers+text", text=["analyst target"],
+                            textposition="middle left", marker=dict(symbol="diamond", size=11, color=GREEN), name="analyst target")
+        fig.update_yaxes(title="price")
+        styled(fig, 470, "PAST YEAR + 12-MONTH MODEL PRICE CONE")
+        fig.update_layout(legend=dict(y=-0.12, yanchor="top", x=0, xanchor="left"))
+        show(fig)
+    with c2:
+        sc_ = BOARD.loc[t, scoring.FACTORS].astype(float)
+        vals = [v if np.isfinite(v) else 0 for v in sc_.values]
+        fig = go.Figure(go.Scatterpolar(r=vals + vals[:1], theta=list(sc_.index) + [sc_.index[0]], fill="toself",
+                                        line=dict(color=AMBER), fillcolor="rgba(245,185,66,0.25)", name=t))
+        med = BOARD[scoring.FACTORS].astype(float).median()
+        fig.add_scatterpolar(r=list(med.values) + [med.values[0]], theta=list(med.index) + [med.index[0]],
+                             line=dict(color=GREY, dash="dot"), name="universe median")
+        fig.update_layout(polar=dict(bgcolor=PANEL, radialaxis=dict(range=[0, 100], gridcolor=GRID, tickfont=dict(size=9)),
+                                     angularaxis=dict(gridcolor=GRID)))
+        show(styled(fig, 430, "FACTOR PROFILE"))
+
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        parts = er_parts(t, RF)
+        blend_v = forecast.blend(parts, er_w)
+        names_ = ["Historical", "CAPM", "Analyst target"]
+        fig = go.Figure()
+        fig.add_bar(x=names_ + ["Blend (before scenario)"], y=[parts[n] * 100 if np.isfinite(parts[n]) else 0 for n in names_] + [blend_v * 100],
+                    marker_color=[GREY, BLUE, GREEN, AMBER],
+                    error_y=dict(type="data", array=[parts["Hist. std error"] * 100, 0, 0, 0], color=RED, thickness=1.5),
+                    text=[f"{er_w[n]}%" if n in er_w else "" for n in names_] + [""], textposition="outside")
+        fig.update_yaxes(title="expected 1-yr return %")
+        show(styled(fig, 330, "EXPECTED RETURN BUILD-UP (labels = weight)", legend=False))
+        st.markdown(f"<div class='qd-note'>Red bar = ±1 standard error of the historical average ({pct(parts['Hist. std error'])}): "
+                    f"the past average alone is too noisy to trust, so it gets a small weight. CAPM = {pct(RF)} + β {HIST.loc[t, 'Beta']:.2f} × "
+                    f"{pct(erp)} premium.</div>", unsafe_allow_html=True)
+    with c2:
+        section("VALUATION vs YOUR UNIVERSE")
+        keys = [("P/E (fwd)", False), ("PEG", False), ("EV/EBITDA", False), ("P/B", False), ("FCF Yield", True),
+                ("Profit Margin", True), ("ROE", True), ("Revenue Growth", True)]
+        rows = []
+        for k, higher_better in keys:
+            v = pd.to_numeric(pd.Series([f.get(k)]), errors="coerce").iloc[0]
+            m = pd.to_numeric(pd.Series([FUND[x].get(k) for x in TICKERS]), errors="coerce").median()
+            verdict = "–" if not (np.isfinite(v) and np.isfinite(m)) else (
+                "better" if (v > m) == higher_better else "worse")
+            isp = k in ("FCF Yield", "Profit Margin", "ROE", "Revenue Growth")
+            fmt = (lambda x: pct(x)) if isp else (lambda x: f"{x:.2f}" if np.isfinite(x) else "–")
+            rows.append({"Metric": k, t: fmt(v), "Universe median": fmt(m), "": verdict})
+        vt = pd.DataFrame(rows)
+        st.dataframe(vt.style.map(lambda x: f"color:{GREEN}" if x == "better" else f"color:{RED}" if x == "worse" else "", subset=[""])
+                     if hasattr(vt.style, "map") else vt, width="stretch", hide_index=True, height=330)
+
+    c1, c2 = st.columns([1, 1])
+    with c1:
+        section("OPTIONS SNAPSHOT")
+        sn = SNAP[t]
+        cards([("ATM implied vol", pct(sn["ATM IV"]), f"expiry {sn['Expiry']}"), ("IV / HV20", f"{sn['IV / HV']:.2f}",
+               "rich" if sn["IV / HV"] > rich else "cheap" if sn["IV / HV"] < cheap else "fair"),
+               ("Expected move", f"±{money(sn['Exp. move $'])}", f"±{pct(sn['Exp. move %'])} in {sn['Days']} days")])
+        st.markdown(f"<div class='qd-note' style='margin-top:.5rem'>Suggested structure: <b style='color:{AMBER}'>{b['Options idea']}</b>. "
+                    f"{opt.STRATEGIES.get(b['Options idea'], '')} Open the Options Lab tab for the full trade ticket.</div>", unsafe_allow_html=True)
+    with c2:
+        section("LATEST HEADLINES", f"average sentiment {SENT[t]:+.2f}" if np.isfinite(SENT[t]) else None)
+        for n in NEWS[t][:5]:
+            col = GREEN if n["sentiment"] > 0.05 else RED if n["sentiment"] < -0.05 else GREY
+            title = f"<a href='{n['url']}' target='_blank'>{n['title']}</a>" if n["url"] else n["title"]
+            st.markdown(f"<div class='qd-news' style='border-left-color:{col}'>{title} "
+                        f"<span class='qd-note'>· <b style='color:{col}'>{n['sentiment']:+.2f}</b></span></div>", unsafe_allow_html=True)
+        if not NEWS[t]:
+            st.caption("No recent headlines from Yahoo.")
+
+    section("ANALYST NOTE (auto-generated from the numbers above)")
+    ranked = sc_.dropna().sort_values(ascending=False)
+    strong = ", ".join(f"{k.lower()} ({v:.0f})" for k, v in ranked.head(2).items())
+    weak = ", ".join(f"{k.lower()} ({v:.0f})" for k, v in ranked.tail(2).items())
+    iv_word = "expensive" if sn["IV / HV"] > rich else "cheap" if sn["IV / HV"] < cheap else "fairly priced"
+    tgt_txt = (f" Analysts' average target is {money(f['Analyst Target'])} ({(f['Analyst Target'] / spot - 1) * 100:+.0f}%)."
+               if f.get("Analyst Target") else "")
+    earn_txt = (f" Earnings on {e:%b %d} fall before the option expiry, so expect implied volatility to drop afterwards."
+                if SNAP[t]["Earnings before expiry"] and e is not None else "")
+    st.markdown(f"<div class='qd-formula'>{t} scores <b>{b['Score']:.0f}/100</b> under the <b>{active}</b> scenario, a "
+                f"{tag(b['View'])} on the current thresholds. Its strongest factors are {strong}; the weakest are {weak}. "
+                f"The model's median 12-month price is <b>{money(b['12m median'])}</b> with a 90% range of "
+                f"{money(b['12m low (5%)'])}–{money(b['12m high (95%)'])}, based on a {pct(r['Exp. Return'])} expected return and "
+                f"{pct(b['Vol forecast'])} volatility.{tgt_txt} Options look {iv_word} relative to recent realized volatility "
+                f"(IV/HV {sn['IV / HV']:.2f}), which is why the suggested structure is <b>{b['Options idea']}</b>.{earn_txt} "
+                f"The market regime is <b>{REG['label']}</b> ({REG['score']:.0f}/100); with a beta of {r['Beta']:.2f}, "
+                f"{'this stock tends to move more than the market' if r['Beta'] > 1.1 else 'this stock tends to move less than the market' if r['Beta'] < 0.9 else 'this stock tends to move with the market'}."
+                f"</div>", unsafe_allow_html=True)
+
+# ===================================================================== 2. risk & return
+with tabs[2]:
     section("RISK TABLE", f"Scenario-adjusted ({active}). {BENCH} shown for reference. VaR/CVaR = typical / average loss on the worst 5% of days.")
     pc = ["Exp. Return", "CAGR (hist.)", "Volatility", "Alpha (Jensen)", "Max Drawdown", "VaR 95% (1d)", "CVaR 95% (1d)"]
     st.dataframe(as_pct(RISK, pc), width="stretch",
@@ -396,7 +583,7 @@ with tabs[1]:
     show(styled(fig, 330, "ROLLING 3-MONTH VOLATILITY"))
 
 # ===================================================================== 3. technicals
-with tabs[2]:
+with tabs[3]:
     section("TREND & MOMENTUM BOARD")
     tp = ["Mom 12-1", "Return 3m", "Rel. strength 6m", "HV 20d", "HV 60d", "HV percentile 1y", "% off 52w high"]
     st.dataframe(as_pct(tech.loc[TICKERS], tp), width="stretch",
@@ -428,7 +615,7 @@ with tabs[2]:
                 "RSI > 70 often read as overbought, < 30 oversold.</div>", unsafe_allow_html=True)
 
 # ===================================================================== 4. fundamentals & news
-with tabs[3]:
+with tabs[4]:
     section("VALUATION & QUALITY")
     fdf = pd.DataFrame(FUND).T.loc[TICKERS]
     fdf["Target upside"] = [(f.get("Analyst Target") / tech.loc[t, "Price"] - 1) if f.get("Analyst Target") else np.nan
@@ -470,13 +657,13 @@ with tabs[3]:
                         f"<b style='color:{col}'>{n['sentiment']:+.2f}</b></span></div>", unsafe_allow_html=True)
 
 # ===================================================================== 5. options lab
-with tabs[4]:
+with tabs[5]:
     c0, c00, c000 = st.columns([1, 1, 2])
     t = c0.selectbox("Underlying", TICKERS, key="opt_t")
     spot, hv = float(tech.loc[t, "Price"]), float(tech.loc[t, "HV 20d"])
     exps = load_expiries(t) or [SNAP[t]["Expiry"]]
     exp = c00.selectbox("Expiry", exps, index=exps.index(SNAP[t]["Expiry"]) if SNAP[t]["Expiry"] in exps else 0)
-    calls, puts, T, src = load_chain(t, exp, spot, RF, hv)
+    calls, puts, T, src = load_chain(t, exp, spot, RF, hv, QDIV[t])
     iv = opt.atm_iv(calls, puts, spot)
     em = opt.expected_move(spot, iv, T)
     rec = BOARD.loc[t, "Options idea"]
@@ -583,7 +770,7 @@ with tabs[4]:
                                     **{c: st.column_config.NumberColumn(format="%.4f") for c in ["delta", "gamma", "theta", "vega"]}})
 
 # ===================================================================== 6. market-maker lab
-with tabs[5]:
+with tabs[6]:
     section("HOW MARKET MAKERS MAKE MONEY",
             "A dealer sells a call slightly above fair value, then buys Δ shares and re-hedges as the stock moves. "
             "Direction no longer matters; the result depends on realized vs implied volatility.")
@@ -697,12 +884,43 @@ with tabs[5]:
                 unsafe_allow_html=True)
 
 # ===================================================================== 7. portfolio
-with tabs[6]:
-    c = st.columns(4)
+with tabs[7]:
+    PRICE_NOW = {t: float(tech.loc[t, "Price"]) for t in TICKERS}
+    MU_ALL = RISK["Exp. Return"]                      # blended, scenario-adjusted (includes benchmark row)
+    _, COV_ALL = portfolio.inputs(prices, TICKERS + [BENCH], 0.0, SC["vol"], 0.0)
+
+    def pf_stats(wd: dict, cash: float = 0.0) -> dict:
+        ks = [k for k, v in wd.items() if v > 0]
+        wv = np.array([wd[k] for k in ks])
+        ret = float(wv @ MU_ALL.loc[ks].values) + cash * RF
+        vol = float(np.sqrt(wv @ COV_ALL.loc[ks, ks].values @ wv))
+        hist = prices[ks].pct_change(fill_method=None).dropna() @ wv + cash * RF / 252
+        return {"Exp. Return": ret, "Volatility": vol, "Sharpe": (ret - RF) / vol if vol else np.nan,
+                "Beta": float(sum(wd[k] * RISK.loc[k, "Beta"] for k in ks)), "Max Drawdown (hist.)": metrics.max_drawdown(hist),
+                "1-day VaR 95%": float(-np.percentile(hist, 5)) * SC["vol"], "Largest position": max(wv) if len(wv) else np.nan,
+                "Holdings": len(ks), "Cash / T-bills": cash, "_hist": hist}
+
+    section("1 · YOUR CURRENT HOLDINGS (optional)", "Type the shares you already own. Leave everything at 0 to build a new portfolio from cash.")
+    hk = "hold_" + "_".join(TICKERS)
+    base_hold = pd.DataFrame({"Ticker": TICKERS, "Shares owned": [0] * len(TICKERS), "Price": [PRICE_NOW[t] for t in TICKERS]})
+    edited = st.data_editor(base_hold, key=hk, hide_index=True, disabled=["Ticker", "Price"], width="stretch",
+                            column_config={"Shares owned": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
+                                           "Price": st.column_config.NumberColumn(format="$%.2f")})
+    shares_now = pd.Series(pd.to_numeric(edited["Shares owned"], errors="coerce").fillna(0).clip(lower=0).values, index=TICKERS)
+    value_now = float(sum(shares_now[t] * PRICE_NOW[t] for t in TICKERS))
+    cur_w = {t: shares_now[t] * PRICE_NOW[t] / value_now for t in TICKERS} if value_now > 0 else {}
+    if value_now > 0:
+        st.markdown(f"<div class='qd-note'>Current portfolio value: <b>{money(value_now, 0)}</b></div>", unsafe_allow_html=True)
+
+    section("2 · TARGET PORTFOLIO")
+    c = st.columns(5)
     uni = c[0].radio("Universe", ["BUY-rated", "BUY + HOLD", "All tickers"], index=1)
     method = c[1].selectbox("Weighting", ["Maximum Sharpe", "Minimum variance", "Inverse volatility", "Equal weight"])
     max_w = c[2].slider("Max weight per stock", 0.10, 1.0, 0.35, 0.05)
-    capital = c[3].number_input("Capital to invest ($)", 1000, 100_000_000, 100_000, 1000)
+    capital = c[3].number_input("Capital ($)", 1000, 100_000_000, int(round(value_now)) if value_now >= 1000 else 100_000, 1000,
+                                help="Defaults to your current portfolio value if you entered holdings.")
+    use_regime = c[4].checkbox("Hold T-bills per market regime", True,
+                               help=f"Regime {REG['label']}: keep {pct(1 - REG['equity_allocation'], 0)} in T-bills, rest in stocks.")
     pick = {"BUY-rated": ["BUY"], "BUY + HOLD": ["BUY", "HOLD"], "All tickers": ["BUY", "HOLD", "AVOID", "n/a"]}[uni]
     names = [t for t in BOARD.index if BOARD.loc[t, "View"] in pick]
     if len(names) < 2:
@@ -711,18 +929,23 @@ with tabs[6]:
     if len(names) < 2:
         st.info("Portfolio construction needs at least 2 tickers. Add more in the sidebar.")
     else:
-        mu, cov = portfolio.inputs(prices, names, SC["haircut"], SC["vol"], SC["fee"])
+        mu = MU_ALL.loc[names]
+        cov = COV_ALL.loc[names, names]
         w = portfolio.weights(method, mu, cov, RF, max_w)
-        ps = portfolio.stats(w, mu, cov, RF)
-        port_r = (prices[names].pct_change(fill_method=None).dropna() @ w)
-        var95 = -np.percentile(port_r, 5) * SC["vol"]
-        cards([("Holdings", len(names), uni), ("Exp. return", pct(ps["Exp. Return"]), active), ("Volatility", pct(ps["Volatility"]), "annual"),
-               ("Sharpe", f"{ps['Sharpe']:.2f}", f"rf {pct(RF)}"), ("Max drawdown", pct(metrics.max_drawdown(port_r)), "historical"),
-               ("1-day VaR 95%", money(var95 * capital, 0), f"on {money(capital, 0)}")])
+        eq = REG["equity_allocation"] if use_regime else 1.0
+        cash = 1 - eq
+        tgt_w = {t: float(wi) * eq for t, wi in zip(names, w)}
+        T_ = pf_stats(tgt_w, cash)
+        cards([("Holdings", T_["Holdings"], uni), ("Exp. return", pct(T_["Exp. Return"]), f"blended · {active}"),
+               ("Volatility", pct(T_["Volatility"]), "annual"), ("Sharpe", f"{T_['Sharpe']:.2f}", f"rf {pct(RF)}"),
+               ("In T-bills", pct(cash, 0), REG["label"] if use_regime else "regime off"),
+               ("1-day VaR 95%", money(T_["1-day VaR 95%"] * capital, 0), f"on {money(capital, 0)}")])
+
         c1, c2 = st.columns([1.3, 1])
         with c1:
             rp = portfolio.random_portfolios(mu, cov, RF)
             fr = portfolio.frontier(mu, cov, max_w)
+            ps = portfolio.stats(w, mu, cov, RF)
             fig = go.Figure()
             fig.add_scatter(x=rp["Volatility"] * 100, y=rp["Exp. Return"] * 100, mode="markers", name="random portfolios",
                             marker=dict(size=4, color=rp["Sharpe"], colorscale=[[0, "#30363d"], [1, AMBER]], opacity=0.6,
@@ -734,36 +957,153 @@ with tabs[6]:
             for t in names:
                 fig.add_scatter(x=[np.sqrt(cov.loc[t, t]) * 100], y=[mu[t] * 100], mode="markers+text", text=[t], textposition="top center",
                                 marker=dict(color="white", size=7), showlegend=False)
-            fig.add_scatter(x=[ps["Volatility"] * 100], y=[ps["Exp. Return"] * 100], mode="markers", name=f"chosen: {method}",
+            fig.add_scatter(x=[ps["Volatility"] * 100], y=[ps["Exp. Return"] * 100], mode="markers", name=f"stocks only: {method}",
                             marker=dict(symbol="star", size=20, color=GREEN, line=dict(color="white", width=1)))
+            if cur_w:
+                cs = pf_stats(cur_w)
+                fig.add_scatter(x=[cs["Volatility"] * 100], y=[cs["Exp. Return"] * 100], mode="markers", name="your holdings",
+                                marker=dict(symbol="x", size=14, color=RED, line=dict(color="white", width=1)))
             fig.update_xaxes(title="volatility %")
-            fig.update_yaxes(title="expected return %")
-            show(styled(fig, 460, "EFFICIENT FRONTIER"))
+            fig.update_yaxes(title="expected return % (blended)")
+            styled(fig, 500, "EFFICIENT FRONTIER")
+            fig.update_layout(legend=dict(y=-0.12, yanchor="top", x=0, xanchor="left"))
+            show(fig)
         with c2:
-            alloc = pd.DataFrame({"Weight": w, "Risk contribution": portfolio.risk_contribution(w, cov.values)}, index=names)
-            alloc["$ amount"] = alloc["Weight"] * capital
-            alloc["Price"] = [tech.loc[t, "Price"] for t in names]
-            alloc["Shares"] = np.floor(alloc["$ amount"] / alloc["Price"]).astype(int)
+            alloc = pd.DataFrame({"Weight": [tgt_w[t] for t in names],
+                                  "Risk contribution": portfolio.risk_contribution(w, cov.values)}, index=names)
             alloc = alloc.sort_values("Weight", ascending=False)
             fig = go.Figure()
             fig.add_bar(x=alloc.index, y=alloc["Weight"] * 100, name="capital weight", marker_color=AMBER)
-            fig.add_bar(x=alloc.index, y=alloc["Risk contribution"] * 100, name="risk contribution", marker_color=PURPLE)
+            fig.add_bar(x=alloc.index, y=alloc["Risk contribution"] * 100, name="share of stock risk", marker_color=PURPLE)
+            if cur_w:
+                fig.add_bar(x=alloc.index, y=[cur_w.get(t, 0) * 100 for t in alloc.index], name="your current weight", marker_color=GREY)
             fig.update_layout(barmode="group")
             fig.update_yaxes(title="%")
-            show(styled(fig, 260, "WEIGHTS vs RISK CONTRIBUTION"))
-            st.dataframe(as_pct(alloc, ["Weight", "Risk contribution"]), width="stretch",
-                         column_config={**pct_cfg(["Weight", "Risk contribution"]),
-                                        "$ amount": st.column_config.NumberColumn(format="$%.0f"),
-                                        "Price": st.column_config.NumberColumn(format="$%.2f")})
-        growth = pd.DataFrame({"Portfolio": (1 + port_r).cumprod(),
-                               BENCH: (1 + prices[BENCH].pct_change(fill_method=None).loc[port_r.index]).cumprod()})
+            show(styled(fig, 460, "WEIGHTS vs RISK CONTRIBUTION"))
+
+        section("3 · SIDE-BY-SIDE COMPARISON", "Expected figures use the blended expected returns under the active scenario; drawdown and VaR are historical.")
+        eqw = {t: 1 / len(TICKERS) for t in TICKERS}
+        cands = {f"Target ({method})": (tgt_w, cash), "Equal weight (all tickers)": (eqw, 0.0)}
+        if cur_w:
+            cands["Your holdings"] = (cur_w, 0.0)
+        cands[BENCH] = ({BENCH: 1.0}, 0.0)
+        CMP = {k: pf_stats(*v) for k, v in cands.items()}
+        cmp_df = pd.DataFrame({k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in CMP.items()}).T
+        pcc = ["Exp. Return", "Volatility", "Max Drawdown (hist.)", "1-day VaR 95%", "Largest position", "Cash / T-bills"]
+        st.dataframe(as_pct(cmp_df.astype(float), pcc), width="stretch",
+                     column_config={**pct_cfg(pcc), "Sharpe": st.column_config.NumberColumn(format="%.2f"),
+                                    "Beta": st.column_config.NumberColumn(format="%.2f"), "Holdings": st.column_config.NumberColumn(format="%d")})
         fig = go.Figure()
-        fig.add_scatter(x=growth.index, y=growth["Portfolio"], name=f"portfolio ({method})", line=dict(color=AMBER, width=2))
-        fig.add_scatter(x=growth.index, y=growth[BENCH], name=BENCH, line=dict(color="white", dash="dot"))
-        show(styled(fig, 320, "HISTORICAL GROWTH OF $1 WITH TODAY'S WEIGHTS (in-sample: optimistic by construction)"))
+        for (k, v), col in zip(CMP.items(), [AMBER, BLUE, RED, "white"] if cur_w else [AMBER, BLUE, "white"]):
+            g = (1 + v["_hist"]).cumprod()
+            fig.add_scatter(x=g.index, y=g, name=k, line=dict(color=col, width=2 if k.startswith("Target") else 1.3,
+                                                              dash="dot" if k == BENCH else None))
+        show(styled(fig, 320, "HISTORICAL GROWTH OF $1 WITH TODAY'S WEIGHTS (in-sample: flatters optimized portfolios)"))
+
+        c1, c2 = st.columns([1.25, 1])
+        with c1:
+            section("4 · REBALANCING TRADES", f"From your current holdings to the target, investing {money(capital, 0)}. Whole shares only.")
+            rows = []
+            for t in TICKERS:
+                tgt_sh = int(np.floor(tgt_w.get(t, 0) * capital / PRICE_NOW[t]))
+                d = tgt_sh - int(shares_now[t])
+                rows.append({"Ticker": t, "Current shares": int(shares_now[t]), "Target shares": tgt_sh,
+                             "Trade": f"BUY {d}" if d > 0 else f"SELL {-d}" if d < 0 else "–", "$ amount": d * PRICE_NOW[t],
+                             "Target weight": tgt_w.get(t, 0) * 100})
+            reb = pd.DataFrame(rows)
+            invested = float((reb["Target shares"] * reb["Ticker"].map(PRICE_NOW)).sum())
+            st.dataframe(reb, width="stretch", hide_index=True,
+                         column_config={"$ amount": st.column_config.NumberColumn(format="$%.0f"),
+                                        "Target weight": st.column_config.NumberColumn(format="%.1f%%")})
+            st.markdown(f"<div class='qd-note'>Stocks after trades: {money(invested, 0)} · T-bills / cash: {money(capital - invested, 0)}"
+                        f"{' (includes the regime buffer)' if use_regime and cash > 0 else ''}.</div>", unsafe_allow_html=True)
+        with c2:
+            section("5 · SECTOR EXPOSURE")
+            sec = lambda wd: pd.Series({(FUND.get(t, {}).get("Sector") or "Unknown"): 0.0 for t in wd}).add(
+                pd.Series([wd[t] for t in wd], index=[FUND.get(t, {}).get("Sector") or "Unknown" for t in wd]).groupby(level=0).sum(), fill_value=0)
+            st_t = sec(tgt_w)
+            if cash > 0:
+                st_t["T-bills / cash"] = cash
+            fig = go.Figure()
+            fig.add_bar(y=st_t.index, x=st_t.values * 100, orientation="h", name="target", marker_color=AMBER)
+            if cur_w:
+                st_c = sec(cur_w).reindex(st_t.index).fillna(0)
+                fig.add_bar(y=st_c.index, x=st_c.values * 100, orientation="h", name="current", marker_color=GREY)
+            fig.update_layout(barmode="group")
+            fig.update_xaxes(title="% of capital")
+            show(styled(fig, 80 + 40 * len(st_t), None))
+            top = st_t.drop("T-bills / cash", errors="ignore")
+            if len(top) and top.max() > 0.4:
+                st.markdown(f"<div class='qd-note' style='color:{RED}'>⚠ {top.idxmax()} is {pct(top.max(), 0)} of the portfolio, "
+                            "a concentration risk.</div>", unsafe_allow_html=True)
+
+        section("6 · 1-YEAR MONTE CARLO SIMULATION",
+                "Re-samples real historical days in 5-day blocks (keeps crash days, fat tails and correlations), re-centred on the "
+                "blended expected returns and scaled by the scenario's volatility multiplier.")
+        c = st.columns([1.2, 1, 3])
+        which = c[0].radio("Simulate", list(k for k in cands if k != BENCH))
+        npaths = c[1].select_slider("Paths", [1000, 2000, 5000], 2000)
+        sim_w, sim_cash = cands[which]
+        start_val = value_now if which == "Your holdings" else capital
+        MC = forecast.monte_carlo(prices, sim_w, MU_ALL.to_dict(), SC["vol"], sim_cash, RF, n_paths=npaths)
+        if MC:
+            stt = MC["stats"]
+            cards([("Median value in 1y", money(start_val * (1 + stt["Median 1y return"]), 0), f"{stt['Median 1y return'] * 100:+.1f}%"),
+                   ("Chance of any loss", pct(stt["P(any loss)"], 0), "after 1 year"),
+                   ("Chance of losing >10%", pct(stt["P(loss > 10%)"], 0), money(start_val * 0.1, 0)),
+                   ("Chance of losing >20%", pct(stt["P(loss > 20%)"], 0), money(start_val * 0.2, 0)),
+                   ("1-year VaR 95%", money(stt["1y VaR 95%"] * start_val, 0), "loss in a 1-in-20 year"),
+                   ("1-year CVaR 95%", money(stt["1y CVaR 95%"] * start_val, 0), "average of those bad years")])
+            c1, c2 = st.columns([1.5, 1])
+            with c1:
+                bd = MC["bands"] * start_val
+                x = pd.bdate_range(prices.index[-1], periods=len(bd))
+                fig = go.Figure()
+                fig.add_scatter(x=list(x) + list(x[::-1]), y=list(bd["p95"]) + list(bd["p05"][::-1]), fill="toself",
+                                fillcolor="rgba(88,166,255,0.10)", line=dict(width=0), name="5–95%")
+                fig.add_scatter(x=list(x) + list(x[::-1]), y=list(bd["p75"]) + list(bd["p25"][::-1]), fill="toself",
+                                fillcolor="rgba(88,166,255,0.25)", line=dict(width=0), name="25–75%")
+                fig.add_scatter(x=x, y=bd["p50"], name="median", line=dict(color=AMBER, width=2))
+                fig.add_hline(y=start_val, line=dict(color=GREY, dash="dot"))
+                fig.update_yaxes(title="portfolio value $")
+                show(styled(fig, 380, f"FAN CHART · {which}"))
+            with c2:
+                tv = MC["terminal"] * 100
+                bins = dict(start=float(tv.min()), end=float(tv.max()), size=float((tv.max() - tv.min()) / 60 or 1))
+                fig = go.Figure()
+                fig.add_histogram(x=tv[tv < 0], xbins=bins, marker_color=RED, name="loss")
+                fig.add_histogram(x=tv[tv >= 0], xbins=bins, marker_color=GREEN, name="gain")
+                fig.update_layout(barmode="overlay")
+                fig.add_vline(x=0, line=dict(color="white", dash="dash"))
+                fig.add_vline(x=-stt["1y VaR 95%"] * 100, line=dict(color=RED, dash="dot"), annotation_text="VaR 95%",
+                              annotation_font_color=RED)
+                fig.update_xaxes(title="1-year return %")
+                show(styled(fig, 380, "DISTRIBUTION OF 1-YEAR OUTCOMES", legend=False))
+
+        section("7 · CRISIS REPLAY", "How today's weights would have done, buy-and-hold, through real market crashes (10 years of data).")
+        with st.spinner("Loading 10 years of prices…"):
+            LONG = load_long_prices(tuple(TICKERS), BENCH)
+        if LONG is None or LONG.empty:
+            st.info("Could not load long price history.")
+        else:
+            reps = {k: forecast.crisis_replay(LONG, v[0], BENCH) for k, v in cands.items() if k != BENCH}
+            first = next(iter(reps.values()))
+            fig = go.Figure()
+            for (k, rdf), col in zip(reps.items(), [AMBER, BLUE, RED]):
+                fig.add_bar(x=rdf.index, y=rdf["Portfolio"] * 100, name=k, marker_color=col)
+            fig.add_bar(x=first.index, y=first[BENCH] * 100, name=BENCH, marker_color="white")
+            fig.update_layout(barmode="group")
+            fig.update_yaxes(title="return during crisis %")
+            show(styled(fig, 340, "CRISIS RETURNS (stocks only, no T-bill buffer)"))
+            tbl = reps[f"Target ({method})"].copy()
+            pcr = ["Portfolio", BENCH, "Portfolio worst drawdown", "vs benchmark"]
+            st.dataframe(as_pct(tbl, pcr), width="stretch", column_config=pct_cfg(pcr))
+            st.markdown("<div class='qd-note'>Stocks with no price history at the time are left out and the rest re-weighted (see "
+                        "Coverage). Past crises are examples, not forecasts; the next one may hit different sectors.</div>",
+                        unsafe_allow_html=True)
 
 # ===================================================================== 8. backtest
-with tabs[7]:
+with tabs[8]:
     section("WALK-FORWARD BACKTEST · TREND + MOMENTUM RULE",
             "Each month end, hold (equal weight) every stock above its moving average with positive 12-1 momentum, using only data "
             "known at that date. Cash earns the risk-free rate. Fundamentals/news are excluded (no free history), so this tests the "
@@ -802,7 +1142,7 @@ with tabs[7]:
                     "so past results flatter the strategy. Past performance does not guarantee future results.</div>", unsafe_allow_html=True)
 
 # ===================================================================== 9. method & checks
-with tabs[8]:
+with tabs[9]:
     section("LIVE CALCULATION CHECKS", "Recomputed independently every time the app runs.")
     chk = []
     c_ = float(opt.bs_price(100, 100, 1, 0.05, 0.2, "call"))
@@ -823,6 +1163,18 @@ with tabs[8]:
     hs = run_hedge(100.0, 100.0, 1.0, 0.05, 0.2, 0.2, 2000, 1, 0.10, "short", 0.0, 1)
     chk.append(("Hedged short call with realized = implied earns ≈ edge ($0.105)", money(hs["summary"]["mean P&L"], 3),
                 abs(hs["summary"]["mean P&L"] - 0.10 * np.exp(0.05)) < 0.08))
+    cq = float(opt.bs_price(100, 95, 0.5, 0.04, 0.25, "call", 0.03))
+    pq = float(opt.bs_price(100, 95, 0.5, 0.04, 0.25, "put", 0.03))
+    rhs = 100 * np.exp(-0.03 * 0.5) - 95 * np.exp(-0.04 * 0.5)
+    chk.append(("Put-call parity with 3% dividend: C − P = S·e^(−qT) − K·e^(−rT)", f"{cq - pq:.6f} vs {rhs:.6f}", abs(cq - pq - rhs) < 1e-9))
+    pt = er_parts(t0, RF)
+    man_b = sum(er_w[k] * pt[k] for k in er_w if np.isfinite(pt[k])) / sum(er_w[k] for k in er_w if np.isfinite(pt[k]))
+    exp_chk = man_b - SC["haircut"] - SC["fee"]
+    chk.append((f"Blended expected return for {t0} recomputed by hand", f"{pct(exp_chk, 3)} vs {pct(RISK.loc[t0, 'Exp. Return'], 3)}",
+                abs(exp_chk - RISK.loc[t0, "Exp. Return"]) < 1e-9))
+    mc_chk = forecast.monte_carlo(prices, {t0: 1.0}, {t0: 0.10}, 1.0, 0.0, RF, n_paths=4000)
+    chk.append(("Monte Carlo mean ≈ target (10% expected → e^0.10 − 1 = 10.5%)", pct(mc_chk["stats"]["Mean 1y return"]),
+                abs(mc_chk["stats"]["Mean 1y return"] - (np.exp(0.10) - 1)) < 0.04))
     wsum = BOARD["Score"].between(0, 100).all()
     chk.append(("All composite scores within 0–100", "yes" if wsum else "no", bool(wsum)))
     st.dataframe(pd.DataFrame(chk, columns=["Check", "Result", "Pass"]), width="stretch", hide_index=True,
@@ -842,7 +1194,12 @@ with tabs[8]:
             sv_out[f"{n} score"] = b["Score"]
         st.session_state.xlsx = export.build_workbook(
             {"Signal Board": view, "Scenarios": sv_out, "Risk": RISK, "Technicals": tech, "Fundamentals": fdf,
-             "Options Snapshot": SNAP_DF}, prices, hc, float(base_risk.loc[hc, "Sharpe"]), RF, bs_in, bs_py)
+             "Options Snapshot": SNAP_DF,
+             "Expected Returns": pd.DataFrame({t: {**er_parts(t, RF), "Blend": forecast.blend(er_parts(t, RF), er_w),
+                                                   "Scenario-adjusted": RISK.loc[t, "Exp. Return"]} for t in TICKERS + [BENCH]}).T,
+             "Market Regime": pd.DataFrame({"Value": {**REG["readings"], **{f"Score · {k}": v for k, v in REG["parts"].items()},
+                                                      "Regime score": REG["score"], "Suggested stock allocation": REG["equity_allocation"]}})},
+            prices, hc, float(base_risk.loc[hc, "Sharpe"]), RF, bs_in, bs_py)
     if "xlsx" in st.session_state:
         c2.download_button("⬇ Download QuantDesk_analysis.xlsx", st.session_state.xlsx,
                            file_name=f"QuantDesk_analysis_{datetime.now():%Y-%m-%d}.xlsx",
@@ -852,13 +1209,18 @@ with tabs[8]:
     st.markdown(r"""
 | Quantity | Definition |
 |---|---|
-| Expected return | mean daily return × 252 − scenario return cut − annual fee |
+| Expected return | blend of historical mean (×252), CAPM (r<sub>f</sub> + β × equity premium) and analyst-target upside, weighted in the sidebar, − scenario return cut − annual fee |
+| Volatility forecast | EWMA (RiskMetrics, λ = 0.94): σ²<sub>t</sub> = λσ²<sub>t−1</sub> + (1−λ)r²<sub>t−1</sub>, annualized |
+| 12-month price range | lognormal: median = S·e<sup>(μ − σ²/2)</sup>, 90% range = median × e<sup>±1.645σ</sup> |
+| Market regime | average of VIX score (35 − VIX)/(35 − 12), yield-curve score 50 + 50 × (10y − 3m)/1.5 pts, trend score 50 + 500 × (index / 200d − 1); per stock: 50 + (regime − 50) × β |
+| Monte Carlo | 1-year block bootstrap (5-day blocks) of real daily returns, re-centred on expected returns |
+| Crisis replay | buy-and-hold return of today's weights over 2018 Q4, Feb–Mar 2020 and 2022 |
 | Volatility | stdev of daily returns × √252 × scenario vol multiplier |
 | Sharpe / Sortino | (return − r<sub>f</sub>) / volatility ; Sortino uses downside deviation only |
 | Beta / Jensen's alpha | cov(stock, benchmark) / var(benchmark) ; return − [r<sub>f</sub> + β(benchmark − r<sub>f</sub>)] |
 | VaR / CVaR 95% | 5th-percentile daily loss / average loss beyond it (historical) |
 | Momentum 12-1 | price 1 month ago / price 12 months ago − 1 |
-| Black-Scholes | C = S·N(d₁) − K·e<sup>−rT</sup>·N(d₂),  d₁ = [ln(S/K) + (r + σ²/2)T] / σ√T,  d₂ = d₁ − σ√T |
+| Black-Scholes-Merton | C = S·e<sup>−qT</sup>·N(d₁) − K·e<sup>−rT</sup>·N(d₂),  d₁ = [ln(S/K) + (r − q + σ²/2)T] / σ√T,  q = dividend yield |
 | Greeks | Δ = N(d₁); Γ = φ(d₁)/(Sσ√T); vega = S·φ(d₁)√T; θ per calendar day |
 | Implied vol | σ that makes Black-Scholes equal the market mid price (Brent root-finder) |
 | Expected move | S × IV × √T (one standard deviation) |
@@ -868,16 +1230,19 @@ with tabs[8]:
     st.markdown(f"""
 **Factor scores (0–100)** · Risk-adj. return = 50 + 25 × Sharpe · Trend = 50 (price > 200d) + 50 (50d > 200d) ·
 Momentum = 50 + 100 × (12-1 return) · Valuation = avg of analyst-target upside (50 + 200 × upside) and PEG (100 − 40 × (PEG − 0.5)) ·
-Sentiment = 50 + 50 × headline score · Stability = avg of (100 − 200 × (vol − 15%)) and (100 + 150 × max drawdown).
+Sentiment = 50 + 50 × headline score · Stability = avg of (100 − 200 × (vol − 15%)) and (100 + 150 × max drawdown) ·
+Market regime = 50 + (regime score − 50) × β.
 Composite = weighted average of available factors (missing factors are skipped and weights re-normalized).
 
 **Options structure rule** · direction from the view; structure from IV/HV: cheap (< {cheap}) → buy options, rich (> {rich}) → sell premium,
 in between → spreads. Grounded in the hedging formula above: options are worth buying when realized vol is likely to exceed implied.
 
 **Assumptions & limitations**
-- Historical returns are a weak predictor of future returns; the scenarios exist to show how sensitive the advice is.
+- No model predicts prices. Expected returns are estimates with wide error bands (see the tear sheet's standard-error bar); the scenarios show how sensitive the advice is.
+- Analyst targets tend to be optimistic, which is why they are capped at ±50% and get only part of the weight.
+- The market regime uses today's readings; regimes can change quickly.
 - Sharpe quirk: for a stock with *negative* excess return, higher volatility makes Sharpe *less* negative. The separate Stability factor offsets this.
-- Black-Scholes assumes constant volatility, no dividends and European exercise; US single-stock options are American and the smile shows vol is not constant.
+- Black-Scholes assumes constant volatility and European exercise (dividends are included as a continuous yield); US single-stock options are American and the smile shows vol is not constant.
 - Yahoo data is free, delayed and occasionally missing or stale (especially option quotes after hours); bid/ask may be zero outside market hours.
 - News sentiment is a lexicon model on headlines only; it misreads sarcasm, context and already-priced news.
 - No taxes, margin requirements or early assignment are modeled. Education only, not financial advice.

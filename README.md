@@ -1,7 +1,7 @@
 # QUANT DESK ▌
 
 An interactive stock and options analysis dashboard built in Python (Streamlit).
-You enter up to 20 tickers. It scores each one on six factors, gives a BUY, HOLD or AVOID view, suggests an
+You enter up to 20 tickers. It scores each one on seven factors (including the overall market regime), gives a BUY, HOLD or AVOID view, suggests an
 options structure with a full trade ticket, stress-tests the advice under different scenarios, and
 includes a market-maker delta-hedging simulator, a portfolio optimizer, a backtest and an Excel export
 for checking the math by hand.
@@ -48,13 +48,14 @@ The first launch can take a minute while Windows prepares the packages. After th
 
 | Tab | What it shows |
 |---|---|
-| Signal Board | Score, view, options idea and reasons for each ticker; factor heatmap; scenario stress test showing whether the advice changes |
+| Signal Board | Market regime strip (VIX, yields, curve, trend); score, view, 12-month model price range, analyst target, options idea and reasons; factor heatmap; scenario stress test |
+| Stock Tear Sheet | One page per stock: price chart with 12-month price cone, factor profile, expected-return build-up, valuation vs your universe, options snapshot, headlines, auto-written analyst note |
 | Risk & Return | Sharpe, Sortino, beta, alpha, max drawdown, VaR/CVaR; growth, drawdown, correlation and rolling-volatility charts |
 | Technicals | 50/200-day averages, RSI, MACD, 12-1 momentum, relative strength, volatility percentile |
 | Fundamentals & News | P/E, PEG, EV/EBITDA, FCF yield, margins, analyst targets; headlines scored for sentiment |
 | Options Lab | Live chain, implied vs. realized vol, expected move, volatility smile, trade ticket (max profit/loss, breakevens, probability of profit, Greeks), payoff chart, 3-D P&L landscape |
 | Market-Maker Lab | Monte Carlo delta-hedging simulation (as in the reference video): dΠ ≈ ½ΓS²(σ²impl − σ²real)dt |
-| Portfolio | Max-Sharpe, min-variance, inverse-vol or equal weights; efficient frontier; risk contribution; share counts for your capital |
+| Portfolio | Your current holdings; target portfolio (max-Sharpe, min-variance, inverse-vol, equal) with optional T-bill buffer from the market regime; side-by-side comparison vs equal weight and the benchmark; rebalancing trades; sector exposure; 1-year Monte Carlo fan chart with loss probabilities; crisis replay (2018, 2020, 2022) |
 | Backtest | Walk-forward monthly test of the trend + momentum rule, after costs, against the benchmark |
 | Method & Checks | Live calculation checks, an Excel export with a "Hand Check" sheet, formulas, assumptions and limitations |
 
@@ -62,12 +63,12 @@ The first launch can take a minute while Windows prepares the packages. After th
 
 ## Checking the math
 
-- **In the app:** the *Method & Checks* tab re-runs eight checks on every load, such as the textbook
+- **In the app:** the *Method & Checks* tab re-runs eleven checks on every load, such as the textbook
   Black-Scholes value, put-call parity, an implied-vol round trip and a hand-computed Sharpe ratio.
 - **In Excel:** use *Build Excel file* to download a workbook. Its **Hand Check** sheet recomputes the Sharpe
   ratio and Black-Scholes prices with Excel formulas (`STDEV.S`, `NORM.S.DIST`) next to Python's numbers.
   Each difference should be 0.
-- **Automated tests:** in Anaconda Prompt, inside this folder, run `python -m pytest -q`. There are 14 tests,
+- **Automated tests:** in Anaconda Prompt, inside this folder, run `python -m pytest -q`. There are 22 tests,
   covering the textbook prices, Greeks against finite differences, the hedging simulator, portfolio
   constraints and a check that the backtest doesn't use future data.
 
@@ -82,6 +83,8 @@ engine/metrics.py      returns, volatility, Sharpe, drawdown, RSI, MACD, momentu
 engine/options.py      Black-Scholes, Greeks, implied vol, strategy builder, payoff stats
 engine/simulate.py     market-maker delta-hedging Monte Carlo
 engine/scoring.py      factor scores -> composite score -> view -> options idea
+engine/market.py       market regime (VIX, Treasury yields, yield curve, trend), live T-bill rate
+engine/forecast.py     EWMA volatility, blended expected return, price ranges, Monte Carlo, crisis replay
 engine/sentiment.py    VADER headline sentiment + finance word list
 engine/portfolio.py    optimizer and efficient frontier
 engine/backtest.py     walk-forward backtest
