@@ -1,0 +1,9 @@
+yfinance>=0.2.50
+pandas>=1.5
+numpy>=1.23
+scipy>=1.10
+streamlit>=1.50
+plotly>=5.20
+openpyxl>=3.0
+vaderSentiment>=3.3
+pytest>=7

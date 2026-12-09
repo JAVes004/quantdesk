@@ -1,0 +1,100 @@
+# QUANT DESK ▌
+
+An interactive stock and options analysis dashboard built in Python (Streamlit).
+You enter up to 20 tickers. It scores each one on six factors, gives a BUY, HOLD or AVOID view, suggests an
+options structure with a full trade ticket, stress-tests the advice under different scenarios, and
+includes a market-maker delta-hedging simulator, a portfolio optimizer, a backtest and an Excel export
+for checking the math by hand.
+
+*Education only, not financial advice. Data comes from Yahoo Finance (free, delayed).*
+
+---
+
+## Setup on Windows with Anaconda
+
+1. **Unzip** this folder somewhere easy to find, such as `Documents\QuantDesk`.
+2. **Double-click `1_Install_QuantDesk.bat`.** It installs the packages listed in `requirements.txt`
+   (Streamlit, Plotly and the sentiment model). This takes a few minutes and only has to be done once.
+3. **Double-click `2_Start_QuantDesk.bat`.** A black window opens, then your browser opens the app at
+   `http://localhost:8501`. Keep the black window open while you use the app (and don't click inside it).
+   Close that window to stop the app.
+
+**If the .bat files don't work** (for example, if Anaconda is installed somewhere else), open **Anaconda Prompt** and run:
+
+```
+cd %USERPROFILE%\Documents\QuantDesk
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+Then open `http://localhost:8501` in your browser.
+
+The first launch can take a minute while Windows prepares the packages. After that it starts quickly.
+
+---
+
+## How to use it
+
+**Sidebar**
+- **Tickers**: type the tickers, then press **RUN ANALYSIS**. Loading 20 tickers takes about a minute
+  the first time; after that the data is cached for an hour.
+- **Scenario**: switch between *Baseline*, *Less favorable* and *Added question: high fees*. Everything
+  updates instantly.
+- **Edit scenario assumptions**: set the risk-free rate, return cut, volatility multiplier and annual fee for each scenario.
+- **Signal weights & thresholds**: set how much each factor counts, the BUY and AVOID cut-offs, and when
+  options count as cheap or rich.
+
+**Tabs**
+
+| Tab | What it shows |
+|---|---|
+| Signal Board | Score, view, options idea and reasons for each ticker; factor heatmap; scenario stress test showing whether the advice changes |
+| Risk & Return | Sharpe, Sortino, beta, alpha, max drawdown, VaR/CVaR; growth, drawdown, correlation and rolling-volatility charts |
+| Technicals | 50/200-day averages, RSI, MACD, 12-1 momentum, relative strength, volatility percentile |
+| Fundamentals & News | P/E, PEG, EV/EBITDA, FCF yield, margins, analyst targets; headlines scored for sentiment |
+| Options Lab | Live chain, implied vs. realized vol, expected move, volatility smile, trade ticket (max profit/loss, breakevens, probability of profit, Greeks), payoff chart, 3-D P&L landscape |
+| Market-Maker Lab | Monte Carlo delta-hedging simulation (as in the reference video): dΠ ≈ ½ΓS²(σ²impl − σ²real)dt |
+| Portfolio | Max-Sharpe, min-variance, inverse-vol or equal weights; efficient frontier; risk contribution; share counts for your capital |
+| Backtest | Walk-forward monthly test of the trend + momentum rule, after costs, against the benchmark |
+| Method & Checks | Live calculation checks, an Excel export with a "Hand Check" sheet, formulas, assumptions and limitations |
+
+---
+
+## Checking the math
+
+- **In the app:** the *Method & Checks* tab re-runs eight checks on every load, such as the textbook
+  Black-Scholes value, put-call parity, an implied-vol round trip and a hand-computed Sharpe ratio.
+- **In Excel:** use *Build Excel file* to download a workbook. Its **Hand Check** sheet recomputes the Sharpe
+  ratio and Black-Scholes prices with Excel formulas (`STDEV.S`, `NORM.S.DIST`) next to Python's numbers.
+  Each difference should be 0.
+- **Automated tests:** in Anaconda Prompt, inside this folder, run `python -m pytest -q`. There are 14 tests,
+  covering the textbook prices, Greeks against finite differences, the hedging simulator, portfolio
+  constraints and a check that the backtest doesn't use future data.
+
+---
+
+## Folder layout
+
+```
+app.py                 the dashboard (layout, charts, inputs)
+engine/data.py         every Yahoo Finance call (prices, fundamentals, news, options)
+engine/metrics.py      returns, volatility, Sharpe, drawdown, RSI, MACD, momentum
+engine/options.py      Black-Scholes, Greeks, implied vol, strategy builder, payoff stats
+engine/simulate.py     market-maker delta-hedging Monte Carlo
+engine/scoring.py      factor scores -> composite score -> view -> options idea
+engine/sentiment.py    VADER headline sentiment + finance word list
+engine/portfolio.py    optimizer and efficient frontier
+engine/backtest.py     walk-forward backtest
+engine/export.py       Excel workbook with the Hand Check sheet
+tests/test_engine.py   independent math checks
+```
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `database is locked` | Already handled (downloads run one at a time). If it still appears, close every Python and Jupyter window and start again. |
+| `YFRateLimitError` / "Too Many Requests" | Yahoo is limiting free requests. Wait a few minutes, or use fewer tickers. |
+| The app hangs and the black window's title starts with "Select" | You clicked inside the window. Click it and press **Esc**. |
+| "Port 8501 is in use" | The app is already running in another window. Close that window, or use the browser tab that is already open. |
+| A ticker shows no options | Some stocks and ETFs have no listed options. The app falls back to a model chain priced with historical volatility and says so. |
