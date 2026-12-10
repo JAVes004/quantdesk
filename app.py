@@ -17,6 +17,10 @@ from engine import backtest, data, export, forecast, market, metrics, portfolio,
 from engine import options as opt
 
 st.set_page_config(page_title="Quant Desk", page_icon="▌", layout="wide", initial_sidebar_state="expanded")
+APP_VERSION = "v7 · 2026-12-09"
+if getattr(data, "ENGINE_VERSION", "old") != APP_VERSION.split(" ")[0]:
+    st.error(f"Version mismatch: app.py is {APP_VERSION.split(' ')[0]} but engine/data.py is "
+             f"{getattr(data, 'ENGINE_VERSION', 'an older version')}. Upload the latest engine/data.py into the engine folder on GitHub.")
 
 # ===================================================================== theme
 AMBER, BLUE, GREEN, RED, PURPLE = "#F5B942", "#58A6FF", "#3FB950", "#F85149", "#BC8CFF"
@@ -50,6 +54,9 @@ html, body, [class*="css"], .stMarkdown, .stDataFrame, input, textarea, button, 
     border:1px solid {GRID}; border-bottom:none; border-radius:6px 6px 0 0; background:{PANEL}; }}
 .stTabs [aria-selected="true"] {{ color:{AMBER} !important; border-color:{AMBER}; }}
 section[data-testid="stSidebar"] {{ border-right:1px solid {GRID}; }}
+.qd-strip {{ display:flex; flex-wrap:wrap; gap:.4rem; margin:.2rem 0 .2rem 0; }}
+.qd-chip {{ border:1px solid {GRID}; background:{PANEL}; border-radius:6px; padding:.2rem .55rem; font-size:.78rem; white-space:nowrap; }}
+.qd-chip small {{ color:{GREY}; }}
 </style>
 """, unsafe_allow_html=True)
 
@@ -117,14 +124,52 @@ def color_view(styler):
 
 
 # ===================================================================== cached data loaders
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def load_prices(tickers: tuple, bench: str, period: str):
     return data.get_prices(list(tickers), bench, period)
 
 
+class _NoData(Exception):
+    """Raised inside cached loaders so an empty Yahoo reply is NOT cached (Streamlit never caches exceptions)."""
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_fund(t):
-    return data.get_fundamentals(t)
+def _load_fund_cached(t):
+    f = data.get_fundamentals(t)
+    if not any(f.get(k) for k in ("Name", "Market Cap", "Sector", "Category", "P/E (fwd)")):
+        raise _NoData(t)
+    return f
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _load_sec_cached(t, price):
+    f = data.get_sec_fundamentals(t, price)
+    if not f or not any(f.get(k) for k in ("Name", "Market Cap", "Profit Margin", "P/E (ttm)")):
+        raise _NoData(t)
+    return f
+
+
+def load_fund(t, price=None):
+    """Company data: Yahoo first; if Yahoo refuses, the SEC's annual-report data; otherwise blanks."""
+    try:
+        f = dict(_load_fund_cached(t))
+        f["Data source"] = "Yahoo"
+        return f
+    except _NoData:
+        pass
+    empty = {label: None for label in data.INFO_FIELDS.values()}
+    empty.update({"PEG": None, "FCF Yield": None, "Dividend Yield": 0.0, "Asset Class": data.classify(t, {}),
+                  "Category": None, "Total Assets": None, "Data source": "unavailable"})
+    if empty["Asset Class"] == "Stock" and price:
+        try:
+            sec = _load_sec_cached(t, round(float(price), 2))
+            empty.update({k: v for k, v in sec.items() if v is not None})
+            empty["Data source"] = f"SEC filings (FY ending {sec.get('Fiscal year end') or '–'})"
+            return empty
+        except _NoData:
+            pass
+    st.session_state.setdefault("fund_missing", set()).add(t)
+    return empty
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -138,8 +183,23 @@ def load_earnings(t):
 
 
 @st.cache_data(ttl=900, show_spinner=False)
+def _load_expiries_cached(t):
+    e = data.get_expiries(t)
+    if not e:
+        raise _NoData(t)          # don't remember an empty answer
+    return e
+
+
 def load_expiries(t):
-    return data.get_expiries(t)
+    try:
+        return _load_expiries_cached(t)
+    except _NoData:
+        return []
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def load_quotes(symbols: tuple):
+    return data.get_live_quotes(list(symbols))
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -154,12 +214,12 @@ def load_long_prices(tickers: tuple, bench: str):
 
 @st.cache_data(ttl=900, show_spinner=False)
 def load_chain(t, expiry, spot, r, hv, q=0.0):
-    """Cleaned chain for one expiry.  Falls back to a model chain (IV = HV) if Yahoo has none."""
+    """Cleaned chain for one expiry: Yahoo, else Cboe's delayed quotes, else a Black-Scholes model chain (IV = HV20)."""
     T = data.years_to(expiry)
-    calls_raw, puts_raw = data.get_chain(t, expiry)
+    calls_raw, puts_raw, feed = data.get_chain(t, expiry)
     calls = opt.clean_chain(calls_raw, spot, T, r, "call", q)
     puts = opt.clean_chain(puts_raw, spot, T, r, "put", q)
-    source = "market"
+    source = f"market · {feed}" if feed else "market"
     if calls.empty or puts.empty:
         step = max(round(spot * 0.025, 0), 0.5)
         ks = np.arange(max(step, round(spot * 0.6 / step) * step), spot * 1.4, step)
@@ -240,20 +300,27 @@ with st.sidebar:
         rich = st.slider("Options 'rich' if IV/HV >", 1.0, 2.0, 1.25, 0.05)
     with st.expander("Options settings"):
         target_dte = st.slider("Target days to expiry", 7, 180, 45)
-    st.markdown("<div class='qd-note'>Data: Yahoo Finance (free, ~15 min delayed).<br>Education only · not financial advice.</div>",
-                unsafe_allow_html=True)
+    st.markdown("**Live prices**")
+    auto_quotes = st.toggle("Auto-refresh quotes every 60 s", True)
+    if st.button("↻  Refresh all prices & analysis", width="stretch"):
+        load_prices.clear()
+        load_quotes.clear()
+        load_market.clear()
+        st.rerun()
+    st.markdown(f"<div class='qd-note'>Data: Yahoo Finance (free, slightly delayed).<br>Education only · not financial advice.<br>"
+                f"<span style='color:{AMBER}'>QuantDesk {APP_VERSION}</span></div>", unsafe_allow_html=True)
 
 tick_req, BENCH, PERIOD = st.session_state.run_args
 
 # ===================================================================== header
 st.markdown(f"""<div class='qd-head'><div><span class='qd-title'>QUANT DESK<span class='qd-cursor'></span></span><br>
 <span class='qd-sub'>multi-factor stock signals · options greeks · market-maker hedging lab</span></div>
-<div class='qd-sub' style='text-align:right'>scenario: <span style='color:{AMBER}'>{active}</span><br>{datetime.now():%Y-%m-%d %H:%M}</div></div>""",
+<div class='qd-sub' style='text-align:right'>{APP_VERSION} · scenario: <span style='color:{AMBER}'>{active}</span><br>{pd.Timestamp.now(tz="America/New_York"):%Y-%m-%d %I:%M %p} ET</div></div>""",
             unsafe_allow_html=True)
 
 # ===================================================================== load & compute
 with st.spinner("Downloading prices…"):
-    prices, missing = load_prices(tick_req, BENCH, PERIOD)
+    prices, missing, LATEST, PSTATUS = load_prices(tick_req, BENCH, PERIOD)
 if prices.empty or BENCH not in prices.columns:
     st.error(f"Could not download prices for the benchmark {BENCH}. Check your internet connection or the ticker, then press RUN.")
     st.stop()
@@ -264,8 +331,47 @@ if not TICKERS:
     st.error("None of the tickers returned data.")
     st.stop()
 
+# ---- near-real-time quotes: refresh today's bar so every calculation uses the latest price
+QUOTES = load_quotes(tuple(dict.fromkeys(TICKERS + [BENCH])))
+_stock_times = [v["regular_time"] for k, v in QUOTES.items() if k in prices.columns and not k.endswith("-USD")]
+if _stock_times:
+    _d = pd.Timestamp(max(_stock_times).date())
+    if prices.index.tz is not None:
+        _d = _d.tz_localize(prices.index.tz)
+    if _d > prices.index[-1] and _d.dayofweek < 5:
+        prices.loc[_d] = pd.Series({c: QUOTES[c]["regular"] if c in QUOTES else np.nan for c in prices.columns})
+        prices = prices.sort_index().ffill(limit=3)
+    elif _d == prices.index[-1]:
+        # market open: today's daily bar is still moving, so use the fresher 1-minute price.
+        # after the close the daily bar is the official closing price, so keep it.
+        for c in prices.columns:
+            if c in QUOTES and QUOTES[c]["session"] == "Regular" and QUOTES[c]["regular_time"].date() == _d.date():
+                prices.loc[_d, c] = QUOTES[c]["regular"]
+ANALYSIS_TIME = max((v["regular_time"] for v in QUOTES.values()), default=None)
+EXPECTED_DAY = data.expected_session_date()
+LAST_DAY = prices.index[-1]
+if LAST_DAY.tz is not None:
+    LAST_DAY = LAST_DAY.tz_localize(None)
+if LAST_DAY.normalize() < EXPECTED_DAY:
+    st.warning(f"Yahoo hasn't sent prices for {EXPECTED_DAY:%a %b %d} yet; the newest prices available are from "
+               f"{LAST_DAY:%a %b %d}. (If {EXPECTED_DAY:%b %d} was a market holiday, this is expected.) "
+               "Press ↻ Refresh all prices & analysis in the sidebar to try again.")
+
 tech = metrics.technicals(prices, BENCH)
 TICKERS = [t for t in TICKERS if t in tech.index]
+PRICE_SRC = {}
+for t in TICKERS:
+    # Official daily close by default. Use the 1-minute quote only when it is newer information:
+    # crypto (trades 24/7), market currently open, or a newer day than the daily data has.
+    q = QUOTES.get(t)
+    last_daily = PSTATUS.get(t, {}).get("last_date")
+    newer = q is not None and last_daily is not None and q["regular_time"].tz_localize(None).normalize() > pd.Timestamp(last_daily).normalize()
+    if q is not None and (t.endswith("-USD") or q["session"] == "Regular" or newer):
+        px_now, PRICE_SRC[t] = q["regular"], ("live 1-min quote" if q["session"] in ("Regular", "24/7") else "1-min quote (newer day)")
+    else:
+        px_now, PRICE_SRC[t] = LATEST.get(t), "official daily close"
+    if px_now is not None and np.isfinite(px_now):
+        tech.loc[t, "Price"] = px_now
 
 # ---- market regime & live risk-free rate
 MKT = load_market()
@@ -282,7 +388,7 @@ RF0 = SCEN["Baseline"]["rf"]
 FUND, NEWS, SENT, EARN, SNAP, VOLF, QDIV = {}, {}, {}, {}, {}, {}, {}
 bar = st.progress(0.0, text="Loading fundamentals, news and option chains…")
 for i, t in enumerate(TICKERS):
-    FUND[t] = load_fund(t)
+    FUND[t] = load_fund(t, float(tech.loc[t, "Price"]))
     SENT[t], NEWS[t] = load_news(t)
     EARN[t] = load_earnings(t)
     exps = load_expiries(t)
@@ -298,6 +404,16 @@ for i, t in enumerate(TICKERS):
                "Earnings before expiry": bool(e is not None and pd.Timestamp.today() <= e <= pd.Timestamp(exp))}
     bar.progress((i + 1) / len(TICKERS), text=f"Loaded {t}")
 bar.empty()
+_fm = [t for t in TICKERS if t in st.session_state.get("fund_missing", set()) and FUND[t].get("Data source") == "unavailable"
+       and FUND[t].get("Asset Class") == "Stock"]
+if _fm:
+    st.warning(f"Neither Yahoo nor the SEC returned company data for {', '.join(_fm)}, so their valuation scores are "
+               "skipped for now. Press ↻ Refresh all prices & analysis in the sidebar in a few minutes.")
+_sec = [t for t in TICKERS if str(FUND[t].get("Data source", "")).startswith("SEC")]
+if _sec:
+    st.info(f"Yahoo refused company details for {', '.join(_sec)} (it often blocks cloud servers), so valuation numbers "
+            "come from the SEC's annual-report data instead. Analyst targets and earnings dates aren't in SEC data.")
+st.session_state["fund_missing"] = set()
 SNAP_DF = pd.DataFrame(SNAP).T
 ASSET = {t: FUND[t].get("Asset Class", "Stock") for t in TICKERS}
 for t in TICKERS:                     # only companies report earnings
@@ -345,6 +461,46 @@ def board_for(sc: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
 
 BOARDS = {name: board_for(s) for name, s in SCEN.items()}
 BOARD, RISK = BOARDS[active]
+
+def render_quotes(q: dict):
+    chips, times = [], []
+    for sym in list(dict.fromkeys(TICKERS + [BENCH])):
+        v = q.get(sym)
+        if not v:
+            continue
+        times.append(v["last_time"])
+        ch = v["regular"] / v["prev_close"] - 1 if v["prev_close"] and np.isfinite(v["prev_close"]) else np.nan
+        col = GREEN if ch > 0 else RED if ch < 0 else GREY
+        ext = ""
+        if v["session"] in ("After hours", "Pre-market", "Closed") and abs(v["last"] / v["regular"] - 1) > 1e-6 and v["last_time"].time() >= __import__("datetime").time(16, 0):
+            ext = f" <small>AH {money(v['last'])}</small>"
+        elif v["session"] == "Pre-market":
+            ext = f" <small>PM {money(v['last'])}</small>"
+        chips.append(f"<span class='qd-chip'><b>{sym}</b> {money(v['regular'])} "
+                     f"<span style='color:{col}'>{'' if not np.isfinite(ch) else f'{ch * 100:+.2f}%'}</span>{ext}</span>")
+    if not chips:
+        st.markdown("<div class='qd-note'>Live quotes unavailable right now (Yahoo didn't respond); prices are the latest daily closes.</div>",
+                    unsafe_allow_html=True)
+        return
+    sessions = {v["session"] for k, v in q.items() if not k.endswith("-USD")}
+    sess = "market open" if "Regular" in sessions else ("pre-market" if "Pre-market" in sessions else
+                                                         "after hours" if "After hours" in sessions else "market closed")
+    upd = max(times).strftime("%I:%M %p ET").lstrip("0")
+    at = ANALYSIS_TIME.strftime("%I:%M %p").lstrip("0") if ANALYSIS_TIME is not None else "–"
+    st.markdown(f"<div class='qd-strip'>{''.join(chips)}</div><div class='qd-note'>LIVE · {sess} · last quote {upd} · "
+                f"change vs previous close · AH = after-hours price · analysis below uses prices as of {at} "
+                f"(press ↻ Refresh in the sidebar to update everything)</div>", unsafe_allow_html=True)
+
+
+_frag = getattr(st, "fragment", None)
+if auto_quotes and _frag is not None:
+    @_frag(run_every="60s")
+    def live_strip():
+        render_quotes(load_quotes(tuple(dict.fromkeys(TICKERS + [BENCH]))))
+else:
+    def live_strip():
+        render_quotes(QUOTES)
+live_strip()
 
 tabs = st.tabs(["◆ SIGNAL BOARD", "STOCK TEAR SHEET", "RISK & RETURN", "TECHNICALS", "FUNDAMENTALS & NEWS", "OPTIONS LAB",
                 "MARKET-MAKER LAB", "PORTFOLIO", "BACKTEST", "METHOD & CHECKS"])
@@ -458,7 +614,7 @@ with tabs[1]:
                 f"  {tag(b['View'])}  <span class='qd-sub'>score <b style='color:{TEXT}'>{b['Score']:.0f}</b>/100 · {active}</span></div>",
                 unsafe_allow_html=True)
     e = EARN[t]
-    cards([("Price", money(spot), f"div. yield {pct(QDIV[t])}"),
+    cards([("Price", money(spot), "latest quote · trades 24/7" if ASSET[t] == "Crypto" else f"div. yield {pct(QDIV[t])}"),
            ("12m model median", money(b["12m median"]), f"{(b['12m median'] / spot - 1) * 100:+.1f}% vs today"),
            ("12m 90% range", f"{money(b['12m low (5%)'], 0)}–{money(b['12m high (95%)'], 0)}", "5th – 95th percentile"),
            ("Analyst target", money(f.get("Analyst Target")) if f.get("Analyst Target") else "–", f"{f.get('# Analysts') or 0} analysts · {f.get('Analyst Rating') or '–'}"),
@@ -527,18 +683,21 @@ with tabs[1]:
             st.markdown("<div class='qd-note'>Company valuation metrics don't apply here, so the Valuation factor is skipped and "
                         "the other factors are re-weighted. Low correlation with the market is what makes these useful as diversifiers.</div>",
                         unsafe_allow_html=True)
-        keys = [("P/E (fwd)", False), ("PEG", False), ("EV/EBITDA", False), ("P/B", False), ("FCF Yield", True),
+        keys = [("P/E (ttm)", False), ("P/E (fwd)", False), ("PEG", False), ("EV/EBITDA", False), ("P/B", False), ("FCF Yield", True),
                 ("Profit Margin", True), ("ROE", True), ("Revenue Growth", True)]
         rows = []
         for k, higher_better in keys:
             v = pd.to_numeric(pd.Series([f.get(k)]), errors="coerce").iloc[0]
             m = pd.to_numeric(pd.Series([FUND[x].get(k) for x in TICKERS if ASSET[x] == "Stock"]), errors="coerce").median()
             verdict = "–" if not (np.isfinite(v) and np.isfinite(m)) else (
-                "better" if (v > m) == higher_better else "worse")
+                "≈ median" if np.isclose(v, m, rtol=0.01) else "better" if (v > m) == higher_better else "worse")
             isp = k in ("FCF Yield", "Profit Margin", "ROE", "Revenue Growth")
             fmt = (lambda x: pct(x)) if isp else (lambda x: f"{x:.2f}" if np.isfinite(x) else "–")
             rows.append({"Metric": k, t: fmt(v), "Universe median": fmt(m), "": verdict})
         vt = pd.DataFrame(rows)
+        vt = vt[~((vt[t] == "–") & (vt["Universe median"] == "–"))].reset_index(drop=True)
+        if ASSET[t] == "Stock":
+            st.caption(f"Source: {FUND[t].get('Data source', '–')}")
         if ASSET[t] == "Stock":
           st.dataframe(vt.style.map(lambda x: f"color:{GREEN}" if x == "better" else f"color:{RED}" if x == "worse" else "", subset=[""])
                      if hasattr(vt.style, "map") else vt, width="stretch", hide_index=True, height=330)
@@ -673,14 +832,16 @@ with tabs[4]:
                             for t, f in FUND.items() if t in TICKERS]
     fdf["News sentiment"] = [SENT[t] for t in TICKERS]
     fdf["Asset Class"] = [ASSET[t] for t in fdf.index]
-    cols = ["Name", "Asset Class", "Sector", "Market Cap", "P/E (ttm)", "P/E (fwd)", "PEG", "P/B", "EV/EBITDA", "FCF Yield",
+    fdf["Data source"] = [FUND[t].get("Data source", "–") for t in fdf.index]
+    cols = ["Name", "Asset Class", "Data source", "Sector", "Market Cap", "P/E (ttm)", "P/E (fwd)", "PEG", "P/B", "EV/EBITDA", "FCF Yield",
             "Profit Margin", "ROE", "Revenue Growth", "Debt/Equity", "Analyst Target", "Target upside",
             "Analyst Rating", "# Analysts", "Short % Float", "News sentiment"]
     fdf = fdf[[c for c in cols if c in fdf]]
     for c in fdf.columns:
-        if c not in ("Name", "Asset Class", "Sector", "Analyst Rating"):
+        if c not in ("Name", "Asset Class", "Data source", "Sector", "Analyst Rating"):
             fdf[c] = pd.to_numeric(fdf[c], errors="coerce")
-    fdf["Market Cap"] = fdf["Market Cap"] / 1e9
+    if "Market Cap" in fdf:
+        fdf["Market Cap"] = fdf["Market Cap"] / 1e9
     pcols = ["FCF Yield", "Profit Margin", "ROE", "Revenue Growth", "Target upside", "Short % Float"]
     st.dataframe(as_pct(fdf, pcols), width="stretch",
                  column_config={**pct_cfg(pcols), "Market Cap": st.column_config.NumberColumn("Mkt Cap ($B)", format="%.1f"),
@@ -722,11 +883,17 @@ with tabs[5]:
     names = list(opt.STRATEGIES)
     strat = c000.selectbox("Strategy", names, index=names.index(rec) if rec in names else 0,
                            help=f"Signal board suggests: {rec}")
-    cards([("Spot", money(spot), t), ("ATM implied vol", pct(iv), f"chain: {src.split(' ')[0]}"), ("Realized vol (20d)", pct(hv), "HV20"),
+    cards([("Spot", money(spot), t), ("ATM implied vol", pct(iv), "chain: " + (src.split(" · ")[-1] if src.startswith("market") else "model")), ("Realized vol (20d)", pct(hv), "HV20"),
            ("IV / HV", f"{iv / hv:.2f}" if hv else "–", "rich" if iv / hv > rich else "cheap" if iv / hv < cheap else "fair"),
            ("Expected move", f"±{money(em)}", f"±{pct(iv * np.sqrt(T))} by {exp}"), ("Days to expiry", round(T * 365), "calendar days")])
     if "model" in src:
-        st.warning(f"No market option chain for {t}; prices below come from Black-Scholes with IV = HV20.")
+        why = ("Crypto, futures and most indexes have no listed options." if ASSET[t] in ("Crypto", "Commodity future", "Index")
+               else "Yahoo and Cboe both failed to send this chain just now (Yahoo often blocks cloud servers).")
+        st.warning(f"No market option chain for {t}. {why} The prices below are a model: Black-Scholes using the stock's "
+                   "own recent volatility (HV20) as the implied volatility, so the IV/HV ratio will read 1.00.")
+    elif "Cboe" in src:
+        st.markdown("<div class='qd-note'>Option chain: Cboe delayed quotes (about 15 minutes old during market hours).</div>",
+                    unsafe_allow_html=True)
     extra = "" if rec in names else " (no options trade suggested; the ticket below is for exploration)"
     st.markdown(f"<div class='qd-note'>Signal board: <b>{BOARD.loc[t, 'View']}</b> → suggested structure <b>{rec}</b>{extra}. "
                 f"<span style='color:{AMBER}'>{strat}:</span> {opt.STRATEGIES.get(strat, '')}</div>", unsafe_allow_html=True)
@@ -1195,6 +1362,27 @@ with tabs[8]:
 
 # ===================================================================== 9. method & checks
 with tabs[9]:
+    section("DATA FRESHNESS", f"Newest trading day expected: {EXPECTED_DAY:%a %b %d, %Y}. Each price comes from the first source "
+            "that has it: long history → 5-day refresh → live chart quote → 1-minute live quote.")
+    _rows = []
+    for sym in list(dict.fromkeys(TICKERS + [BENCH])):
+        stt = PSTATUS.get(sym, {})
+        lq = QUOTES.get(sym)
+        ld = stt.get("last_date")
+        _rows.append({"Ticker": sym, "Newest daily close": ld.strftime("%a %b %d") if ld is not None else "–",
+                      "Daily source": stt.get("source", "–"),
+                      "Live quote time (ET)": lq["last_time"].strftime("%b %d %I:%M %p") if lq else "unavailable",
+                      "Price used": float(tech.loc[sym, "Price"]) if sym in tech.index else float(prices[sym].dropna().iloc[-1]),
+                      "Price source": PRICE_SRC.get(sym, "official daily close"),
+                      "Company data": FUND.get(sym, {}).get("Data source", "–") if sym in FUND else "–",
+                      "Option chain": (SNAP[sym]["Chain"].split(" · ")[-1] if SNAP[sym]["Chain"].startswith("market") else "model (none available)")
+                                      if sym in SNAP else "–",
+                      "Up to date": bool((ld is not None and pd.Timestamp(ld).normalize() >= EXPECTED_DAY) or
+                                         (lq is not None and lq["regular_time"].tz_localize(None).normalize() >= EXPECTED_DAY))})
+    st.dataframe(pd.DataFrame(_rows), width="stretch", hide_index=True,
+                 column_config={"Price used": st.column_config.NumberColumn(format="$%.2f"),
+                                "Up to date": st.column_config.CheckboxColumn()})
+
     section("LIVE CALCULATION CHECKS", "Recomputed independently every time the app runs.")
     chk = []
     c_ = float(opt.bs_price(100, 100, 1, 0.05, 0.2, "call"))

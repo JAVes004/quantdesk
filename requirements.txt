@@ -7,3 +7,4 @@ plotly>=5.20
 openpyxl>=3.0
 vaderSentiment>=3.3
 pytest>=7
+requests>=2.28

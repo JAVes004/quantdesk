@@ -61,6 +61,34 @@ The first launch can take a minute while Windows prepares the packages. After th
 
 ---
 
+## Live prices
+
+A strip of near-real-time quotes sits above the tabs and refreshes itself every 60 seconds (toggle in the sidebar).
+It shows each ticker's latest regular-session price, the change from the previous close, and the after-hours (AH) or
+pre-market (PM) price when the market is closed. Quotes come from Yahoo's 1-minute data, which is usually within a minute
+or two of live for US stocks (some exchanges are delayed 15 minutes). The analysis tabs use the prices from the last full
+run; press **↻ Refresh all prices & analysis** in the sidebar to recompute everything with the newest prices. True
+tick-by-tick data needs a paid feed or a broker API.
+
+### How prices are kept current
+Yahoo serves long daily histories from a copy that can lag a day behind, so the newest prices are rebuilt from up to
+four sources, each filling only what the previous one missed: the long history → a short 5-day daily request → Yahoo's
+live chart quote for anything still behind → the 1-minute live quote. After the market closes, the app uses the
+**official daily close**; while the market is open it uses the live price. The **Method & Checks → Data freshness**
+table shows, for every ticker, the newest close, where it came from, and a tick when it is up to date. If Yahoo has not
+published the latest day anywhere yet, a yellow warning says so. The version shown in the sidebar (e.g. "v6") confirms
+which build is running.
+
+### When Yahoo refuses (common on Streamlit Cloud)
+Yahoo protects its company-details and option-chain endpoints with a login cookie that it often refuses to shared
+cloud servers, while price data keeps working. QuantDesk then switches automatically:
+- **Option chains → Cboe's free delayed quotes** (cdn.cboe.com, ~15 minutes old, real bids/asks/IV). Only if Cboe also
+  fails does the Options Lab fall back to a Black-Scholes *model* chain (IV = recent realized volatility), and it says so.
+- **Company data → the SEC's free XBRL data** from each company's latest annual report (data.sec.gov): P/E, PEG, P/B,
+  FCF yield, profit margin, ROE, revenue growth. Analyst targets, forward P/E and earnings dates are not in SEC data.
+  The SEC asks for a contact in requests; set `SEC_CONTACT` at the top of `engine/data.py` to your name and e-mail.
+- The **Data freshness** table (Method & Checks) shows the source used for every ticker's prices, company data and options.
+
 ## Asset classes
 
 Besides stocks, you can enter ETFs (`SPY`, `QQQ`, `XLK`), bond ETFs (`TLT`, `AGG`), commodity ETFs (`GLD`, `SLV`, `USO`, `DBC`),
@@ -77,7 +105,7 @@ Yahoo option chains, so the Options Lab uses a model chain.
 - **In Excel:** use *Build Excel file* to download a workbook. Its **Hand Check** sheet recomputes the Sharpe
   ratio and Black-Scholes prices with Excel formulas (`STDEV.S`, `NORM.S.DIST`) next to Python's numbers.
   Each difference should be 0.
-- **Automated tests:** in Anaconda Prompt, inside this folder, run `python -m pytest -q`. There are 22 tests,
+- **Automated tests:** in Anaconda Prompt, inside this folder, run `python -m pytest -q`. There are 25 tests,
   covering the textbook prices, Greeks against finite differences, the hedging simulator, portfolio
   constraints and a check that the backtest doesn't use future data.
 
