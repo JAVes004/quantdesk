@@ -61,6 +61,15 @@ The first launch can take a minute while Windows prepares the packages. After th
 
 ---
 
+## Asset classes
+
+Besides stocks, you can enter ETFs (`SPY`, `QQQ`, `XLK`), bond ETFs (`TLT`, `AGG`), commodity ETFs (`GLD`, `SLV`, `USO`, `DBC`),
+crypto (`BTC-USD`, `ETH-USD`), crypto ETFs (`IBIT`, `ETHA`), futures (`GC=F`, `CL=F`) and indexes (`^GSPC`, `^IXIC`).
+Use **Quick add asset groups** in the sidebar to add a whole group at once. The app labels each ticker's asset class, skips
+company-valuation scores where they don't apply, keeps indexes out of the portfolio (they can't be bought directly), and
+shows a summary by asset class. ETFs give the most complete results (real option chains); crypto and futures have no
+Yahoo option chains, so the Options Lab uses a model chain.
+
 ## Checking the math
 
 - **In the app:** the *Method & Checks* tab re-runs eleven checks on every load, such as the textbook

@@ -196,13 +196,19 @@ with st.sidebar:
     st.markdown(f"<div class='qd-title' style='font-size:1.2rem'>▌ INPUTS</div>", unsafe_allow_html=True)
     with st.form("load"):
         txt = st.text_area("Tickers (max 20)", ", ".join(st.session_state.run_args[0]), height=90,
-                           help="Comma or space separated, e.g. AAPL MSFT NVDA")
+                           help="Stocks (AAPL), ETFs (SPY, GLD), crypto (BTC-USD), futures (GC=F), indexes (^GSPC). Comma or space separated.")
+        add_groups = st.multiselect("Quick add asset groups", list(data.PRESETS),
+                                    help="Adds these tickers to the list above when you press RUN.")
         bench_in = st.text_input("Benchmark", st.session_state.run_args[1])
         period_in = st.selectbox("Price history", ["2y", "3y", "5y", "10y"],
                                  index=["2y", "3y", "5y", "10y"].index(st.session_state.run_args[2]))
         if st.form_submit_button("▶  RUN ANALYSIS", width="stretch", type="primary"):
             parsed = [t.strip().upper() for t in txt.replace(",", " ").split() if t.strip()]
-            st.session_state.run_args = (tuple(dict.fromkeys(parsed))[:20], bench_in.strip().upper() or "SPY", period_in)
+            for g in add_groups:
+                parsed += data.PRESETS[g]
+            uniq = list(dict.fromkeys(parsed))
+            st.session_state.truncated = uniq[20:]
+            st.session_state.run_args = (tuple(uniq[:20]), bench_in.strip().upper() or "SPY", period_in)
 
     st.markdown("**Scenario**")
     scen_names = list(st.session_state.scen)
@@ -293,6 +299,24 @@ for i, t in enumerate(TICKERS):
     bar.progress((i + 1) / len(TICKERS), text=f"Loaded {t}")
 bar.empty()
 SNAP_DF = pd.DataFrame(SNAP).T
+ASSET = {t: FUND[t].get("Asset Class", "Stock") for t in TICKERS}
+for t in TICKERS:                     # only companies report earnings
+    if ASSET[t] != "Stock":
+        EARN[t] = None
+        SNAP[t]["Earnings before expiry"] = False
+SNAP_DF = pd.DataFrame(SNAP).T
+INVESTABLE = [t for t in TICKERS if ASSET[t] != "Index"]
+if st.session_state.get("truncated"):
+    st.warning(f"Limit is 20 tickers; left out: {', '.join(st.session_state.truncated)}")
+_notes = []
+if any(ASSET[t] == "Index" for t in TICKERS):
+    _notes.append("Indexes (^…) can't be bought directly: they're scored for reference but left out of the portfolio. "
+                  "Use an ETF that tracks them (SPY, QQQ, DIA, IWM).")
+if any(ASSET[t] == "Commodity future" for t in TICKERS):
+    _notes.append("Futures (=F) prices jump when contracts roll over, which distorts returns; commodity ETFs (GLD, SLV, USO, DBC) are cleaner.")
+if any(ASSET[t] in ("Crypto", "Commodity future", "Index") for t in TICKERS):
+    _notes.append("Crypto, futures and indexes have no company fundamentals (valuation factor skipped) and, on Yahoo, usually no "
+                  "option chain (Options Lab falls back to a model chain).")
 
 
 HIST = metrics.risk_table(prices, BENCH, RF0)      # unadjusted history: beta, historical mean, vol
@@ -349,10 +373,11 @@ with tabs[0]:
             f"12-month price range = lognormal model using the blended expected return and EWMA volatility. Scenario: {active}.")
     view = BOARD[["Score", "View", "Options idea"]].join(tech[["Price"]]).join(
         BOARD[["12m median", "12m low (5%)", "12m high (95%)"]])
-    view["Analyst target"] = [FUND[t].get("Analyst Target") for t in view.index]
+    view["Analyst target"] = [FUND[t].get("Analyst Target") or np.nan for t in view.index]
     view = view.join(RISK[["Exp. Return", "Volatility", "Sharpe", "Max Drawdown"]]).join(SNAP_DF[["IV / HV", "Expiry"]])
     view["Next earnings"] = [EARN[t].strftime("%Y-%m-%d") if EARN[t] is not None else "–" for t in view.index]
     view["Why"] = BOARD["Why"]
+    view.insert(2, "Asset class", [ASSET[t] for t in view.index])
     view = view.sort_values("Score", ascending=False)
     disp = as_pct(view, ["Exp. Return", "Volatility", "Max Drawdown"])
     disp["IV / HV"] = disp["IV / HV"].astype(float)
@@ -364,6 +389,20 @@ with tabs[0]:
                                 "IV / HV": st.column_config.NumberColumn(format="%.2f"),
                                 "Why": st.column_config.TextColumn(width="medium"),
                                 **pct_cfg(["Exp. Return", "Volatility", "Max Drawdown"])})
+    for n_ in _notes:
+        st.markdown(f"<div class='qd-note'>ℹ {n_}</div>", unsafe_allow_html=True)
+    if len(set(ASSET.values())) > 1:
+        section("BY ASSET CLASS")
+        ac = pd.DataFrame({"Asset class": [ASSET[t] for t in BOARD.index], "Score": BOARD["Score"],
+                           "BUY": (BOARD["View"] == "BUY").astype(int), "Exp. Return": RISK.loc[BOARD.index, "Exp. Return"],
+                           "Volatility": RISK.loc[BOARD.index, "Volatility"], "Beta": RISK.loc[BOARD.index, "Beta"]})
+        acg = ac.groupby("Asset class").agg(Count=("Score", "size"), **{"Avg score": ("Score", "mean")}, **{"# BUY": ("BUY", "sum")},
+                                            **{"Avg exp. return": ("Exp. Return", "mean")}, **{"Avg volatility": ("Volatility", "mean")},
+                                            **{"Avg beta": ("Beta", "mean")})
+        st.dataframe(as_pct(acg, ["Avg exp. return", "Avg volatility"]), width="stretch",
+                     column_config={**pct_cfg(["Avg exp. return", "Avg volatility"]),
+                                    "Avg score": st.column_config.NumberColumn(format="%.0f"),
+                                    "Avg beta": st.column_config.NumberColumn(format="%.2f")})
     if SNAP_DF["Earnings before expiry"].any():
         flagged = ", ".join(SNAP_DF.index[SNAP_DF["Earnings before expiry"].astype(bool)])
         st.markdown(f"<div class='qd-note'>⚠ Earnings before the option expiry for <b>{flagged}</b>: implied vol is usually inflated "
@@ -414,7 +453,8 @@ with tabs[1]:
     f, b, r = FUND[t], BOARD.loc[t], RISK.loc[t]
     spot = float(tech.loc[t, "Price"])
     st.markdown(f"<div style='margin:.3rem 0 .6rem 0'><span class='qd-title' style='font-size:1.6rem'>{t}</span>"
-                f"<span class='qd-sub'>  {f.get('Name') or ''} · {f.get('Sector') or '–'} · {f.get('Industry') or ''}</span>"
+                f"<span class='qd-sub'>  {f.get('Name') or ''} · <span style='color:{AMBER}'>{ASSET[t]}</span> · "
+                f"{f.get('Sector') or '–'}{' · ' + f['Industry'] if f.get('Industry') and ASSET[t] == 'Stock' else ''}</span>"
                 f"  {tag(b['View'])}  <span class='qd-sub'>score <b style='color:{TEXT}'>{b['Score']:.0f}</b>/100 · {active}</span></div>",
                 unsafe_allow_html=True)
     e = EARN[t]
@@ -476,20 +516,31 @@ with tabs[1]:
                     f"the past average alone is too noisy to trust, so it gets a small weight. CAPM = {pct(RF)} + β {HIST.loc[t, 'Beta']:.2f} × "
                     f"{pct(erp)} premium.</div>", unsafe_allow_html=True)
     with c2:
-        section("VALUATION vs YOUR UNIVERSE")
+        section("VALUATION vs OTHER STOCKS" if ASSET[t] == "Stock" else f"{ASSET[t].upper()} PROFILE")
+        if ASSET[t] != "Stock":
+            prof = {"Asset class": ASSET[t], "Category": f.get("Category") or "–",
+                    "Total assets": money(f["Total Assets"] / 1e9, 1) + "B" if f.get("Total Assets") else "–",
+                    "Yield": pct(QDIV[t]), "Beta vs " + BENCH: f"{HIST.loc[t, 'Beta']:.2f}",
+                    "Correlation vs " + BENCH: f"{prices[[t, BENCH]].pct_change(fill_method=None).corr().iloc[0, 1]:.2f}",
+                    "Volatility (EWMA)": pct(VOLF[t]), "Max drawdown": pct(HIST.loc[t, "Max Drawdown"])}
+            st.dataframe(pd.DataFrame({"": prof}), width="stretch", height=330)
+            st.markdown("<div class='qd-note'>Company valuation metrics don't apply here, so the Valuation factor is skipped and "
+                        "the other factors are re-weighted. Low correlation with the market is what makes these useful as diversifiers.</div>",
+                        unsafe_allow_html=True)
         keys = [("P/E (fwd)", False), ("PEG", False), ("EV/EBITDA", False), ("P/B", False), ("FCF Yield", True),
                 ("Profit Margin", True), ("ROE", True), ("Revenue Growth", True)]
         rows = []
         for k, higher_better in keys:
             v = pd.to_numeric(pd.Series([f.get(k)]), errors="coerce").iloc[0]
-            m = pd.to_numeric(pd.Series([FUND[x].get(k) for x in TICKERS]), errors="coerce").median()
+            m = pd.to_numeric(pd.Series([FUND[x].get(k) for x in TICKERS if ASSET[x] == "Stock"]), errors="coerce").median()
             verdict = "–" if not (np.isfinite(v) and np.isfinite(m)) else (
                 "better" if (v > m) == higher_better else "worse")
             isp = k in ("FCF Yield", "Profit Margin", "ROE", "Revenue Growth")
             fmt = (lambda x: pct(x)) if isp else (lambda x: f"{x:.2f}" if np.isfinite(x) else "–")
             rows.append({"Metric": k, t: fmt(v), "Universe median": fmt(m), "": verdict})
         vt = pd.DataFrame(rows)
-        st.dataframe(vt.style.map(lambda x: f"color:{GREEN}" if x == "better" else f"color:{RED}" if x == "worse" else "", subset=[""])
+        if ASSET[t] == "Stock":
+          st.dataframe(vt.style.map(lambda x: f"color:{GREEN}" if x == "better" else f"color:{RED}" if x == "worse" else "", subset=[""])
                      if hasattr(vt.style, "map") else vt, width="stretch", hide_index=True, height=330)
 
     c1, c2 = st.columns([1, 1])
@@ -621,12 +672,13 @@ with tabs[4]:
     fdf["Target upside"] = [(f.get("Analyst Target") / tech.loc[t, "Price"] - 1) if f.get("Analyst Target") else np.nan
                             for t, f in FUND.items() if t in TICKERS]
     fdf["News sentiment"] = [SENT[t] for t in TICKERS]
-    cols = ["Name", "Sector", "Market Cap", "P/E (ttm)", "P/E (fwd)", "PEG", "P/B", "EV/EBITDA", "FCF Yield",
+    fdf["Asset Class"] = [ASSET[t] for t in fdf.index]
+    cols = ["Name", "Asset Class", "Sector", "Market Cap", "P/E (ttm)", "P/E (fwd)", "PEG", "P/B", "EV/EBITDA", "FCF Yield",
             "Profit Margin", "ROE", "Revenue Growth", "Debt/Equity", "Analyst Target", "Target upside",
             "Analyst Rating", "# Analysts", "Short % Float", "News sentiment"]
     fdf = fdf[[c for c in cols if c in fdf]]
     for c in fdf.columns:
-        if c not in ("Name", "Sector", "Analyst Rating"):
+        if c not in ("Name", "Asset Class", "Sector", "Analyst Rating"):
             fdf[c] = pd.to_numeric(fdf[c], errors="coerce")
     fdf["Market Cap"] = fdf["Market Cap"] / 1e9
     pcols = ["FCF Yield", "Profit Margin", "ROE", "Revenue Growth", "Target upside", "Short % Float"]
@@ -887,7 +939,7 @@ with tabs[6]:
 with tabs[7]:
     PRICE_NOW = {t: float(tech.loc[t, "Price"]) for t in TICKERS}
     MU_ALL = RISK["Exp. Return"]                      # blended, scenario-adjusted (includes benchmark row)
-    _, COV_ALL = portfolio.inputs(prices, TICKERS + [BENCH], 0.0, SC["vol"], 0.0)
+    _, COV_ALL = portfolio.inputs(prices, list(dict.fromkeys(TICKERS + [BENCH])), 0.0, SC["vol"], 0.0)
 
     def pf_stats(wd: dict, cash: float = 0.0) -> dict:
         ks = [k for k, v in wd.items() if v > 0]
@@ -901,14 +953,14 @@ with tabs[7]:
                 "Holdings": len(ks), "Cash / T-bills": cash, "_hist": hist}
 
     section("1 · YOUR CURRENT HOLDINGS (optional)", "Type the shares you already own. Leave everything at 0 to build a new portfolio from cash.")
-    hk = "hold_" + "_".join(TICKERS)
-    base_hold = pd.DataFrame({"Ticker": TICKERS, "Shares owned": [0] * len(TICKERS), "Price": [PRICE_NOW[t] for t in TICKERS]})
+    hk = "hold_" + "_".join(INVESTABLE)
+    base_hold = pd.DataFrame({"Ticker": INVESTABLE, "Shares owned": [0] * len(INVESTABLE), "Price": [PRICE_NOW[t] for t in INVESTABLE]})
     edited = st.data_editor(base_hold, key=hk, hide_index=True, disabled=["Ticker", "Price"], width="stretch",
                             column_config={"Shares owned": st.column_config.NumberColumn(min_value=0, step=1, format="%d"),
                                            "Price": st.column_config.NumberColumn(format="$%.2f")})
-    shares_now = pd.Series(pd.to_numeric(edited["Shares owned"], errors="coerce").fillna(0).clip(lower=0).values, index=TICKERS)
-    value_now = float(sum(shares_now[t] * PRICE_NOW[t] for t in TICKERS))
-    cur_w = {t: shares_now[t] * PRICE_NOW[t] / value_now for t in TICKERS} if value_now > 0 else {}
+    shares_now = pd.Series(pd.to_numeric(edited["Shares owned"], errors="coerce").fillna(0).clip(lower=0).values, index=INVESTABLE)
+    value_now = float(sum(shares_now[t] * PRICE_NOW[t] for t in INVESTABLE))
+    cur_w = {t: shares_now[t] * PRICE_NOW[t] / value_now for t in INVESTABLE} if value_now > 0 else {}
     if value_now > 0:
         st.markdown(f"<div class='qd-note'>Current portfolio value: <b>{money(value_now, 0)}</b></div>", unsafe_allow_html=True)
 
@@ -922,10 +974,10 @@ with tabs[7]:
     use_regime = c[4].checkbox("Hold T-bills per market regime", True,
                                help=f"Regime {REG['label']}: keep {pct(1 - REG['equity_allocation'], 0)} in T-bills, rest in stocks.")
     pick = {"BUY-rated": ["BUY"], "BUY + HOLD": ["BUY", "HOLD"], "All tickers": ["BUY", "HOLD", "AVOID", "n/a"]}[uni]
-    names = [t for t in BOARD.index if BOARD.loc[t, "View"] in pick]
+    names = [t for t in BOARD.index if BOARD.loc[t, "View"] in pick and t in INVESTABLE]
     if len(names) < 2:
         st.info(f"Only {len(names)} name(s) in '{uni}' under {active}; using all tickers instead.")
-        names = list(BOARD.index)
+        names = [t for t in BOARD.index if t in INVESTABLE]
     if len(names) < 2:
         st.info("Portfolio construction needs at least 2 tickers. Add more in the sidebar.")
     else:
@@ -982,8 +1034,8 @@ with tabs[7]:
             show(styled(fig, 460, "WEIGHTS vs RISK CONTRIBUTION"))
 
         section("3 · SIDE-BY-SIDE COMPARISON", "Expected figures use the blended expected returns under the active scenario; drawdown and VaR are historical.")
-        eqw = {t: 1 / len(TICKERS) for t in TICKERS}
-        cands = {f"Target ({method})": (tgt_w, cash), "Equal weight (all tickers)": (eqw, 0.0)}
+        eqw = {t: 1 / len(INVESTABLE) for t in INVESTABLE}
+        cands = {f"Target ({method})": (tgt_w, cash), "Equal weight (all investable)": (eqw, 0.0)}
         if cur_w:
             cands["Your holdings"] = (cur_w, 0.0)
         cands[BENCH] = ({BENCH: 1.0}, 0.0)
@@ -1004,7 +1056,7 @@ with tabs[7]:
         with c1:
             section("4 · REBALANCING TRADES", f"From your current holdings to the target, investing {money(capital, 0)}. Whole shares only.")
             rows = []
-            for t in TICKERS:
+            for t in INVESTABLE:
                 tgt_sh = int(np.floor(tgt_w.get(t, 0) * capital / PRICE_NOW[t]))
                 d = tgt_sh - int(shares_now[t])
                 rows.append({"Ticker": t, "Current shares": int(shares_now[t]), "Target shares": tgt_sh,
@@ -1018,7 +1070,7 @@ with tabs[7]:
             st.markdown(f"<div class='qd-note'>Stocks after trades: {money(invested, 0)} · T-bills / cash: {money(capital - invested, 0)}"
                         f"{' (includes the regime buffer)' if use_regime and cash > 0 else ''}.</div>", unsafe_allow_html=True)
         with c2:
-            section("5 · SECTOR EXPOSURE")
+            section("5 · SECTOR / ASSET-CLASS EXPOSURE")
             sec = lambda wd: pd.Series({(FUND.get(t, {}).get("Sector") or "Unknown"): 0.0 for t in wd}).add(
                 pd.Series([wd[t] for t in wd], index=[FUND.get(t, {}).get("Sector") or "Unknown" for t in wd]).groupby(level=0).sum(), fill_value=0)
             st_t = sec(tgt_w)
