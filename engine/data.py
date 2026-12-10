@@ -21,6 +21,11 @@ def get_prices(tickers: list[str], benchmark: str, period: str = "5y"):
     if isinstance(close, pd.Series):
         close = close.to_frame(syms[0])
     close = close.dropna(how="all")
+    # Crypto trades 7 days a week; stocks don't. Keep only days the benchmark traded, so weekend
+    # rows don't add fake zero-return days to stocks (crypto weekend moves roll into Monday's return).
+    bench = benchmark.upper()
+    if bench in close.columns and close[bench].notna().sum() > 60:
+        close = close[close[bench].notna()]
     missing = [s for s in syms if s not in close.columns or close[s].notna().sum() < 60]
     close = close.drop(columns=[m for m in missing if m in close.columns])
     return close.ffill(limit=3), missing
@@ -37,12 +42,59 @@ INFO_FIELDS = {
 }
 
 
+# ---------------------------------------------------------------- asset classes
+PRESETS = {
+    "Major index ETFs": ["SPY", "QQQ", "DIA", "IWM"],
+    "Sector ETFs": ["XLK", "XLF", "XLE", "XLV", "XLI", "XLY", "XLP", "XLU"],
+    "Bonds": ["TLT", "IEF", "AGG", "HYG"],
+    "Commodities": ["GLD", "SLV", "USO", "DBC"],
+    "Crypto": ["BTC-USD", "ETH-USD", "SOL-USD"],
+    "Crypto ETFs": ["IBIT", "ETHA"],
+    "International": ["EFA", "EEM", "VXUS"],
+    "Indexes (reference only)": ["^GSPC", "^IXIC", "^DJI", "^RUT"],
+}
+COMMODITY_ETFS = {"GLD", "IAU", "SLV", "USO", "UNG", "DBC", "PDBC", "GSG", "DBA", "CPER", "PPLT", "GLDM", "SGOL", "BNO"}
+CRYPTO_ETFS = {"IBIT", "FBTC", "GBTC", "ARKB", "BITB", "ETHA", "FETH", "ETHE", "BITO"}
+BOND_ETFS = {"TLT", "IEF", "SHY", "AGG", "BND", "HYG", "LQD", "TIP", "BIL", "SGOV", "JNK", "MUB", "EMB"}
+
+
+def classify(ticker: str, info: dict) -> str:
+    """Stock, ETF, Bond ETF, Commodity ETF, Crypto ETF, Crypto, Commodity future, Index or Fund."""
+    t = ticker.upper()
+    qt = (info.get("quoteType") or "").upper()
+    cat = (info.get("category") or "").lower()
+    if t.startswith("^") or qt == "INDEX":
+        return "Index"
+    if t.endswith("=F") or qt == "FUTURE":
+        return "Commodity future"
+    if t.endswith("-USD") or qt == "CRYPTOCURRENCY":
+        return "Crypto"
+    if qt == "ETF" or t in COMMODITY_ETFS | CRYPTO_ETFS | BOND_ETFS:
+        if t in CRYPTO_ETFS or "digital" in cat:
+            return "Crypto ETF"
+        if t in COMMODITY_ETFS or "commodit" in cat or "precious" in cat or "energy limited" in cat:
+            return "Commodity ETF"
+        if t in BOND_ETFS or "bond" in cat or "treasury" in cat or "government" in cat:
+            return "Bond ETF"
+        return "ETF"
+    if qt == "MUTUALFUND":
+        return "Fund"
+    return "Stock"
+
+
 def get_fundamentals(ticker: str) -> dict:
     try:
         info = yf.Ticker(ticker).info or {}
     except Exception:
         info = {}
     out = {label: info.get(key) for key, label in INFO_FIELDS.items()}
+    out["Asset Class"] = classify(ticker, info)
+    out["Category"] = info.get("category")
+    out["Total Assets"] = info.get("totalAssets")
+    if out["Asset Class"] != "Stock" and not out.get("Sector"):
+        out["Sector"] = out["Category"] or out["Asset Class"]
+    if out["Asset Class"] in ("Index", "Crypto", "Commodity future"):
+        out["Name"] = out.get("Name") or info.get("longName") or ticker
     if out.get("PEG") is None:
         out["PEG"] = info.get("pegRatio")
     mc, fcf = out.get("Market Cap"), out.get("Free Cash Flow")
@@ -50,7 +102,7 @@ def get_fundamentals(ticker: str) -> dict:
     # Dividend yield as a fraction (Yahoo's own 'dividendYield' field changed units over time,
     # so compute it from the annual dividend and price instead).
     rate, px = info.get("dividendRate"), info.get("currentPrice") or info.get("regularMarketPrice")
-    dy = rate / px if rate and px else info.get("trailingAnnualDividendYield")
+    dy = rate / px if rate and px else (info.get("trailingAnnualDividendYield") or info.get("yield"))
     out["Dividend Yield"] = float(min(max(dy, 0.0), 0.15)) if isinstance(dy, (int, float)) and dy == dy else 0.0
     return out
 
